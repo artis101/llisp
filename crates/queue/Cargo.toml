@@ -1,0 +1,11 @@
+[package]
+name = "llisp-queue"
+description = "The one durable priority queue every message waits in"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+llisp-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

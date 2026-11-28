@@ -1,0 +1,16 @@
+{
+  "cameras": [
+    {
+      "name": "front-door",
+      "host": "192.0.2.10",
+      "port": 7441,
+      "stream_url": "rtsps://192.0.2.10:7441/REPLACE_ME"
+    },
+    {
+      "name": "cabin",
+      "host": "192.0.2.20",
+      "port": 7441,
+      "stream_url": "rtsps://192.0.2.20:7441/REPLACE_ME"
+    }
+  ]
+}

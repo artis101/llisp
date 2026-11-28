@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/engine",
+    "crates/runtime",
+    "crates/caps",
+    "crates/plugins",
+    "crates/media",
+    "crates/channels",
+    "crates/queue",
+    "crates/audit",
+    "crates/eval",
+    "crates/shell",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+llisp-core = { path = "crates/core" }
+llisp-engine = { path = "crates/engine" }
+llisp-runtime = { path = "crates/runtime" }
+llisp-caps = { path = "crates/caps" }
+llisp-plugins = { path = "crates/plugins" }
+llisp-media = { path = "crates/media" }
+llisp-channels = { path = "crates/channels" }
+llisp-queue = { path = "crates/queue" }
+llisp-audit = { path = "crates/audit" }
+llisp-eval = { path = "crates/eval" }

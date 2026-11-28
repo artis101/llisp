@@ -1,0 +1,27 @@
+{
+  "state_dir": "../state",
+  "prompt": "prompt.md",
+  "engine": { "kind": "mock" },
+  "plugins": ["notes"],
+  "ask_policy": "chat",
+  "policies": [
+    {
+      "id": "chat",
+      "version": 1,
+      "priority": "question",
+      "capabilities": ["camera.list@1", "camera.snapshot@1", "notes.append@1"]
+    },
+    {
+      "id": "protect",
+      "version": 1,
+      "priority": "background",
+      "capabilities": ["camera.snapshot@1", "notes.append@1"],
+      "stop_after": "notes.append@1",
+      "engines": ["mock", "edge"]
+    }
+  ],
+  "channels": [
+    { "name": "cameras", "kind": "camera", "policy": "protect", "wake": "once_per_key" },
+    { "name": "backfill", "kind": "timer", "policy": "protect", "settings": { "every_secs": 1800 } }
+  ]
+}

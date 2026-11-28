@@ -1,0 +1,10 @@
+[package]
+name = "llisp-runtime"
+description = "The project's own edge runtime: the reference engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+llisp-core.workspace = true
+llisp-engine.workspace = true

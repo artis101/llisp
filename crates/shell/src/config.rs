@@ -1,0 +1,137 @@
+//! The device's own config: one JSON file, checked in full at load.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use llisp_core::Policy;
+use llisp_engine::ModelRef;
+use serde::{Deserialize, Serialize};
+
+use crate::Error;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    /// Where the event log, notes, queue and audit log live.
+    pub state_dir: PathBuf,
+    /// The one system prompt.
+    pub prompt: PathBuf,
+    pub engine: EngineConfig,
+    /// The policy questions run under.
+    pub ask_policy: String,
+    pub policies: Vec<Policy>,
+    /// Plugins to load, by name. Each one's settings are its own file,
+    /// `plugins/<name>.json` beside this one.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    /// The sources information arrives from.
+    #[serde(default)]
+    pub channels: Vec<ChannelConfig>,
+    /// The directory this config was read from.
+    #[serde(skip)]
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngineConfig {
+    /// A scripted engine, for building the harness before a real one.
+    Mock,
+    /// An OpenAI- or Anthropic-compatible endpoint.
+    Remote { base_url: String, model: String },
+    /// The project's own runtime on this device.
+    Edge { model: ModelRef },
+}
+
+impl EngineConfig {
+    pub fn model(&self) -> ModelRef {
+        match self {
+            EngineConfig::Mock => ModelRef {
+                name: "scripted".to_string(),
+                path: None,
+                projector: None,
+            },
+            EngineConfig::Remote { model, .. } => ModelRef {
+                name: model.clone(),
+                path: None,
+                projector: None,
+            },
+            EngineConfig::Edge { model } => model.clone(),
+        }
+    }
+}
+
+/// One channel, as far as the shell needs to know it: a name, a kind to
+/// hand to the channel loader, and how its signals become messages. What the
+/// channel is and what it connects to are in its own settings, which the
+/// shell passes on unread.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChannelConfig {
+    pub name: String,
+    pub kind: String,
+    /// The policy this channel's messages run under.
+    pub policy: String,
+    #[serde(default)]
+    pub wake: Wake,
+    /// Settings given inline. Without them the channel's own file is used:
+    /// `channels/<name>.json` beside this config.
+    #[serde(default)]
+    pub settings: Option<serde_json::Value>,
+}
+
+/// A wake rule decides, without the model, whether a signal becomes a
+/// message at all. Every turn it saves is seconds saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wake {
+    #[default]
+    Always,
+    /// A signal whose key is already in the event log never wakes the model.
+    OncePerKey,
+}
+
+impl Config {
+    /// Read a config. Relative paths in it are relative to the file.
+    pub fn read(path: impl AsRef<Path>) -> Result<Config, Error> {
+        let path = path.as_ref();
+        let bytes = fs::read(path)
+            .map_err(|error| Error::Config(format!("{}: {error}", path.display())))?;
+        let mut config: Config = serde_json::from_slice(&bytes)?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        config.state_dir = base.join(&config.state_dir);
+        config.prompt = base.join(&config.prompt);
+        config.dir = base.to_path_buf();
+        Ok(config)
+    }
+
+    /// A plugin's own settings, parsed but not interpreted.
+    pub fn plugin_settings(&self, name: &str) -> Result<serde_json::Value, Error> {
+        self.settings_file("plugins", name)
+    }
+
+    /// A channel's own settings, parsed but not interpreted.
+    pub fn channel_settings(&self, channel: &ChannelConfig) -> Result<serde_json::Value, Error> {
+        match &channel.settings {
+            Some(inline) => Ok(inline.clone()),
+            None => self.settings_file("channels", &channel.name),
+        }
+    }
+
+    /// `<kind>/<name>.json` beside the config, or `Null` when there is none.
+    fn settings_file(&self, kind: &str, name: &str) -> Result<serde_json::Value, Error> {
+        let path = self.dir.join(kind).join(format!("{name}.json"));
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| Error::Config(format!("{}: {error}", path.display()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(serde_json::Value::Null)
+            }
+            Err(error) => Err(Error::Config(format!("{}: {error}", path.display()))),
+        }
+    }
+
+    pub fn channel(&self, name: &str) -> Option<&ChannelConfig> {
+        self.channels.iter().find(|channel| channel.name == name)
+    }
+}

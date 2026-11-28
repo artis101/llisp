@@ -1,0 +1,23 @@
+[package]
+name = "llisp"
+description = "The shell: one process that is the agent harness for an edge device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "llisp"
+path = "src/main.rs"
+
+[dependencies]
+llisp-core.workspace = true
+llisp-engine.workspace = true
+llisp-runtime.workspace = true
+llisp-caps.workspace = true
+llisp-plugins.workspace = true
+llisp-channels.workspace = true
+llisp-queue.workspace = true
+llisp-audit.workspace = true
+llisp-eval.workspace = true
+serde.workspace = true
+serde_json.workspace = true

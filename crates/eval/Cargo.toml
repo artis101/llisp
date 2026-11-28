@@ -1,0 +1,10 @@
+[package]
+name = "llisp-eval"
+description = "The evaluation suite: every change is measured on the device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
