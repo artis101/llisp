@@ -317,7 +317,7 @@ fn parity_with_the_reference_projector() {
 
 /// The images the device path is checked on: small generated ones, and
 /// the recordings' pixels where `LLISP_PARITY_DIR` is.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn device_images() -> Vec<(usize, usize, Vec<u8>)> {
     let (w, h) = (210, 130);
     let rgb8 = (0..w * h * 3)
@@ -343,7 +343,7 @@ fn device_images() -> Vec<(usize, usize, Vec<u8>)> {
 /// attention; and the time of each, after a warm-up run, with the time of
 /// each kind of step when each runs on its own. Run with
 /// `--test-threads=1` for the times to mean anything.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_device_agrees_with_the_processor() {
     let Some(mmproj) = env_path("LLISP_MMPROJ") else {

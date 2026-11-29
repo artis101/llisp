@@ -187,7 +187,7 @@ Each of these is a type or a test, not a convention.
   each turn's time went. The model's file is pinned in memory. On
   Linux the same graph runs in CUDA kernels, correct and only partly tuned:
   on a Jetson Orin NX about 7 positions a second one at a time and 36 in
-  batches. The image projector there still runs on the processor.
+  batches, and the image projector takes about 5 s for a 1280x720 frame.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 91 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,

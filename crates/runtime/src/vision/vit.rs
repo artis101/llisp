@@ -82,7 +82,7 @@ pub struct Projector {
 #[allow(clippy::large_enum_variant)]
 enum Held {
     Host(Host),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Device(super::device::Device),
 }
 
@@ -622,7 +622,7 @@ impl Projector {
     /// there is one that takes the file's formats, unless `LLISP_CPU` is
     /// set; on the processor otherwise.
     pub fn load(path: &Path) -> Result<Projector> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if std::env::var_os("LLISP_CPU").is_none() {
             let gguf = Gguf::open(path)?;
             let hp = read_hparams(&gguf)?;
@@ -664,13 +664,13 @@ impl Projector {
     pub(super) fn embed_planes(&self, w: usize, h: usize, planes: &[f32]) -> Result<Embeddings> {
         match &self.weights {
             Held::Host(host) => Ok(host.embed(&self.hp, w, h, planes)),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Held::Device(device) => device.embed(&self.hp, w, h, planes, None),
         }
     }
 
     /// The device path's weights, for the device tests.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(super) fn device(&self) -> Option<&super::device::Device> {
         match &self.weights {
             Held::Device(device) => Some(device),

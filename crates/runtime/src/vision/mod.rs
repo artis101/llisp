@@ -27,7 +27,7 @@
 //! (`vit.rs`, the definition of the arithmetic), with the weights
 //! expanded to f32 when the file is opened (about 1.3 GB).
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod device;
 mod jpeg;
 mod resize;

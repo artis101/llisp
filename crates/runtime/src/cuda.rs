@@ -143,6 +143,22 @@ const GRAPH: &[&str] = &[
     "weighted_sum_at",
 ];
 
+/// The kernels of `vit.cu`, the vision encoder's steps, by name. They run
+/// through [`Batch::graph`] as the kernels of `graph.cu` do.
+const VIT: &[&str] = &[
+    "vit_norm",
+    "vit_bias",
+    "vit_add",
+    "vit_rope",
+    "vit_softmax",
+    "vit_merge",
+];
+
+/// The most blocks a grid has along its second dimension. A plane that is
+/// taller is given this many rows of blocks, and its kernel goes on to the
+/// rows `gridDim.y` further down.
+const GRID_HEIGHT: usize = 65535;
+
 /// Must match `MatvecParams` in `common.cuh`.
 #[repr(C)]
 struct MatvecParams {
@@ -744,6 +760,10 @@ impl Gpu {
         for (&function, kernel) in GRAPH.iter().zip(compile(&context, graph, GRAPH)?) {
             other.insert(function, kernel);
         }
+        let vit = include_str!("../kernels/cuda/vit.cu");
+        for (&function, kernel) in VIT.iter().zip(compile(&context, vit, VIT)?) {
+            other.insert(function, kernel);
+        }
         let floats = |value: f32| -> Result<Floats> {
             let mut floats = Floats {
                 memory: Memory::new(&context, 4)?,
@@ -1102,7 +1122,9 @@ impl Batch<'_> {
         let (grid, threads) = match grid {
             Grid::Groups(groups) => ((groups, 1, depth), LANES),
             Grid::Wide { groups, threads } => ((groups, 1, depth), threads),
-            Grid::Plane { width, height } => ((width.div_ceil(FLAT), height, depth), FLAT),
+            Grid::Plane { width, height } => {
+                ((width.div_ceil(FLAT), height.min(GRID_HEIGHT), depth), FLAT)
+            }
             Grid::Threads(threads) => ((threads.div_ceil(FLAT), 1, depth), FLAT),
         };
         self.launch(function, grid, threads, &mut arguments, kernel);
