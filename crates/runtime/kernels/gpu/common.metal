@@ -9,8 +9,8 @@
 //   buffer 2  y, `rows` floats
 //   buffer 3  MatvecParams
 //
-// It is dispatched as `rows` threadgroups of one SIMD group (32 threads)
-// each. The threads of a group share the row's blocks between them, lane
+// It is dispatched as threadgroups of one SIMD group (32 threads) each,
+// one per row. The threads of a group share the row's blocks between them, lane
 // `i` taking blocks i, i + 32, ..., and the row's sum is their `simd_sum`.
 //
 // A kernel that reads the weights in words wider than a byte says so in
@@ -20,33 +20,71 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#define NONE 0xffffffffu
+
 struct MatvecParams {
     uint rows;
     uint cols;
     float scale;
     uint x_stride;      // floats from one slot's input to the next
     uint expert_bytes;  // bytes of one expert's matrix; 0 for a plain one
-    uint first_id;      // where this product's slots start in `ids`
+    uint jobs;          // where the job table starts in `ids`, or NONE
+    uint batch;         // positions, when there is no job table
+    uint used;          // slots per position
+    uint x_step;        // floats from one position's input to the next
+    uint y_step;        // floats from one position's output to the next
+    uint row_bytes;     // bytes of one row of weights
 };
 
-// One dispatch can hold several products of the same shape, "slots": the
-// same matrix kind applied for each of the experts a position chose. Slot
-// `s` reads the expert named by ids[first_id + s], takes its input
-// `x_stride` floats after the previous slot's and writes its `rows`
-// outputs after the previous slot's. It is `rows * slots` threadgroups;
-// group g is row g % rows of slot g / rows. A plain matrix is one slot,
-// with an `ids` of zero and a `scales` of one.
+// One dispatch holds the same product for a whole batch of positions, and
+// a row's threadgroup computes it for one position after another: the
+// row's weights are fetched from memory once however many positions use
+// them, and each position's sum is added up exactly as it would be alone.
 //
-//   buffer 4  ids, one uint per slot: which expert
+// A plain matrix is one job, `rows` threadgroups: every position's input,
+// `x_step` floats apart, gives that position's output, `y_step` apart.
+//
+// With experts, each position has `used` slots, a slot being one expert
+// it chose: slot s of a position reads its input `x_stride` floats after
+// slot s - 1's and writes its `rows` outputs after slot s - 1's. The work
+// is grouped by expert, a job per expert in use, so that an expert many
+// positions chose is still read once: it is `rows * jobs` threadgroups,
+// group g being row g % rows of job g / rows. The job table is how many
+// jobs there are, then three uints per job: which expert, how many
+// (position, slot) pairs of it the job has, and where its list of them
+// starts in `ids`; an entry of the list is position * used + slot. The
+// dispatch is sized for the most jobs there could be, and a group past
+// the last job does nothing.
+//
+//   buffer 4  ids, as uints: the job table and the lists
 //   buffer 5  scales, one float per expert, multiplied into the product
-#define MATVEC_SLOT \
-    const uint slot = group.x / p.rows; \
+#define MATVEC_JOB \
     const uint row = group.x % p.rows; \
-    const uint expert = ids[p.first_id + slot]; \
+    uint expert = 0, turns = p.batch, entries = 0; \
+    if (p.jobs != NONE) { \
+        device const uint *table = ids + p.jobs; \
+        const uint job = group.x / p.rows; \
+        if (job >= table[0]) { \
+            return; \
+        } \
+        expert = table[1 + 3 * job]; \
+        turns = table[2 + 3 * job]; \
+        entries = table[3 + 3 * job]; \
+    } \
     w += ulong(expert) * p.expert_bytes; \
-    x += slot * p.x_stride; \
-    y += slot * p.rows; \
-    const float row_scale = p.scale * scales[expert];
+    const float row_scale = p.scale * scales[expert]; \
+    device const float *const x_first = x; \
+    device float *const y_first = y;
+
+// What follows, up to MATVEC_END, runs once for each of the job's
+// (position, slot) pairs, with `x` and `y` that pair's input and output.
+#define MATVEC_EACH \
+    for (uint turn = 0; turn < turns; turn++) { \
+        const uint entry = p.jobs != NONE ? ids[entries + turn] : turn; \
+        device const float *x = x_first + ulong(entry / p.used) * p.x_step + (entry % p.used) * p.x_stride; \
+        device float *y = y_first + ulong(entry / p.used) * p.y_step + (entry % p.used) * p.rows;
+
+#define MATVEC_END }
 
 #define LANES 32
 

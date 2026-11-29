@@ -13,6 +13,10 @@
 // mul_mv.metal, MIT), whose lane layout this follows, the 32 is taken off
 // each code before the product. The block is not a multiple of four bytes
 // long, so its words are read as 16-bit halves.
+//
+// decode16's sixteen weights are those ggml's dequantize_q6_K (ggml-metal,
+// dequantize.h, MIT) gives for one `il`, multiplied as q6_k_block in
+// quant/kquant.rs multiplies them.
 
 static inline uint u32_at(device const uchar *p) {
     return u16_at(p) | (u16_at(p + 2) << 16);
@@ -32,29 +36,50 @@ kernel void matvec_q6_k(device const uchar *w [[buffer(0)]],
                         device const float *scales [[buffer(5)]],
                         uint3 group [[threadgroup_position_in_grid]],
                         ushort lane [[thread_index_in_simdgroup]]) {
-    MATVEC_SLOT
+    MATVEC_JOB
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 210;
     const uint n = (lane / 8) % 2;
     const uint l = 4 * (lane % 8);
     device const uchar *r = w + ulong(row) * row_bytes;
-    float sum = 0.0f;
-    for (uint b = lane / 16; b < blocks; b += 2) {
-        device const float *xb = x + 256 * b + 128 * n + l;
-        const float4 x0 = float4(*(device const packed_float4 *)xb);
-        const float4 x1 = float4(*(device const packed_float4 *)(xb + 32));
-        const float4 x2 = float4(*(device const packed_float4 *)(xb + 64));
-        const float4 x3 = float4(*(device const packed_float4 *)(xb + 96));
-        device const uchar *block = r + b * 210;
-        const uint q1 = u32_at(block + 64 * n + l);
-        const uint q2 = u32_at(block + 64 * n + 32 + l);
-        const uint qh = u32_at(block + 128 + 32 * n + l);
-        device const char *sc = (device const char *)block + 192 + 8 * n + l / 16;
-        const float part = dot(x0, codes6(q1, qh << 4)) * float(sc[0])
-                         + dot(x1, codes6(q2, qh << 2)) * float(sc[2])
-                         + dot(x2, codes6(q1 >> 4, qh)) * float(sc[4])
-                         + dot(x3, codes6(q2 >> 4, qh >> 2)) * float(sc[6]);
-        sum += half_even(block + 208) * part;
+    MATVEC_EACH
+        float sum = 0.0f;
+        for (uint b = lane / 16; b < blocks; b += 2) {
+            device const float *xb = x + 256 * b + 128 * n + l;
+            const float4 x0 = float4(*(device const packed_float4 *)xb);
+            const float4 x1 = float4(*(device const packed_float4 *)(xb + 32));
+            const float4 x2 = float4(*(device const packed_float4 *)(xb + 64));
+            const float4 x3 = float4(*(device const packed_float4 *)(xb + 96));
+            device const uchar *block = r + b * 210;
+            const uint q1 = u32_at(block + 64 * n + l);
+            const uint q2 = u32_at(block + 64 * n + 32 + l);
+            const uint qh = u32_at(block + 128 + 32 * n + l);
+            device const char *sc = (device const char *)block + 192 + 8 * n + l / 16;
+            const float part = dot(x0, codes6(q1, qh << 4)) * float(sc[0])
+                             + dot(x1, codes6(q2, qh << 2)) * float(sc[2])
+                             + dot(x2, codes6(q1 >> 4, qh)) * float(sc[4])
+                             + dot(x3, codes6(q2 >> 4, qh >> 2)) * float(sc[6]);
+            sum += half_even(block + 208) * part;
+        }
+        write_row(y, row_scale, row, sum, lane);
+    MATVEC_END
+}
+
+// Sixteen weights are those of one of the block's sixteen scales: sixteen
+// low nibbles and sixteen top bit pairs.
+static inline void decode16(device const uchar *row, uint k, thread float4x4 &out) {
+    device const uchar *block = row + (k / 256) * 210;
+    const uint j = k % 256;
+    const uint n = j / 128;
+    const uint quarter = (j % 128) / 32;
+    const uint l = j % 32;
+    device const uchar *ql = block + 64 * n + 32 * (quarter % 2) + l;
+    device const uchar *qh = block + 128 + 32 * n + l;
+    const char sc = ((device const char *)block)[192 + 8 * n + 2 * quarter + l / 16];
+    const float scale = half_even(block + 208) * float(sc);
+    for (uint i = 0; i < 4; i++) {
+        const uint low = u32_at(ql + 4 * i) >> (4 * (quarter / 2));
+        const uint top = (u32_at(qh + 4 * i) >> (2 * quarter)) << 4;
+        out[i] = codes6(low, top) * scale;
     }
-    write_row(y, row_scale, row, sum, lane);
 }

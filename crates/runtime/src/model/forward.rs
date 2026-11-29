@@ -779,12 +779,40 @@ impl Model {
         out
     }
 
-    /// Evaluates one position and returns the final hidden state, from
-    /// which [`Model::logits`] gives the next-token scores.
-    pub fn step(&self, state: &mut State, input: Input, mut trace: Option<Trace>) -> Vec<f32> {
+    /// Evaluates several positions in a row and returns the last one's
+    /// final hidden state. On the device they go through the graph
+    /// together, which is much faster than one at a time and gives each
+    /// the same numbers.
+    pub fn steps(&self, state: &mut State, inputs: &[Input]) -> Vec<f32> {
+        assert!(!inputs.is_empty(), "no positions to evaluate");
+        #[cfg(target_os = "macos")]
+        if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
+            let mut hidden = Vec::new();
+            for inputs in inputs.chunks(super::graph::MAX_BATCH) {
+                let mut rows = Vec::with_capacity(inputs.len() * self.hp.n_embd);
+                for input in inputs {
+                    rows.extend(self.enter(input, &mut None));
+                }
+                hidden = self
+                    .step_on_device(graph, accel, dev, state.pos, &rows, &mut None)
+                    .expect("the device runs the positions");
+                state.pos += inputs.len();
+            }
+            dev.release(accel).expect("the device has memory");
+            return hidden;
+        }
+        let mut hidden = Vec::new();
+        for &input in inputs {
+            hidden = self.step(state, input, None);
+        }
+        hidden
+    }
+
+    /// What a position starts from: a token's embedding, normalized, or
+    /// an image's as it is.
+    fn enter(&self, input: &Input, trace: &mut Option<Trace>) -> Vec<f32> {
         let hp = &self.hp;
-        let trace = &mut trace;
-        let mut cur = match input {
+        match *input {
             Input::Token(id) => {
                 assert!(
                     (id as usize) < hp.vocab,
@@ -800,7 +828,15 @@ impl Model {
                 assert_eq!(embd.len(), hp.n_embd, "an embedding is n_embd values");
                 embd.to_vec()
             }
-        };
+        }
+    }
+
+    /// Evaluates one position and returns the final hidden state, from
+    /// which [`Model::logits`] gives the next-token scores.
+    pub fn step(&self, state: &mut State, input: Input, mut trace: Option<Trace>) -> Vec<f32> {
+        let hp = &self.hp;
+        let trace = &mut trace;
+        let mut cur = self.enter(&input, trace);
         #[cfg(target_os = "macos")]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
             let hidden = self

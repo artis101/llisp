@@ -25,21 +25,35 @@ kernel void matvec_nvfp4(device const uchar *w [[buffer(0)]],
                          device const float *scales [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          ushort lane [[thread_index_in_simdgroup]]) {
-    MATVEC_SLOT
+    MATVEC_JOB
     const uint blocks = p.cols / 64;
     const uint row_bytes = blocks * 36;
     const uint k = lane % 8;
     const uint run = k / 2;
     device const uchar *r = w + ulong(row) * row_bytes;
-    float sum = 0.0f;
-    for (uint b = lane / 8; b < blocks; b += 4) {
-        device const float *xb = x + 64 * b + 16 * run + 4 * (k % 2);
-        const float4 lo = float4(*(device const packed_float4 *)xb);
-        const float4 hi = float4(*(device const packed_float4 *)(xb + 8));
-        device const uchar *block = r + b * 36;
-        const uint q = *(device const uint *)(block + 4 + 4 * k);
-        const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
-        sum += ue4m3_half(block[run]) * (part * E2M1_UNSCALE);
-    }
-    write_row(y, row_scale, row, sum, lane);
+    MATVEC_EACH
+        float sum = 0.0f;
+        for (uint b = lane / 8; b < blocks; b += 4) {
+            device const float *xb = x + 64 * b + 16 * run + 4 * (k % 2);
+            const float4 lo = float4(*(device const packed_float4 *)xb);
+            const float4 hi = float4(*(device const packed_float4 *)(xb + 8));
+            device const uchar *block = r + b * 36;
+            const uint q = *(device const uint *)(block + 4 + 4 * k);
+            const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
+            sum += ue4m3_half(block[run]) * (part * E2M1_UNSCALE);
+        }
+        write_row(y, row_scale, row, sum, lane);
+    MATVEC_END
+}
+
+// Sixteen weights are one run.
+static inline void decode16(device const uchar *row, uint k, thread float4x4 &out) {
+    device const uchar *block = row + (k / 64) * 36;
+    const uint run = (k % 64) / 16;
+    device const uint *q = (device const uint *)(block + 4 + 8 * run);
+    const float scale = ue4m3_half(block[run]) * E2M1_UNSCALE;
+    out[0] = e2m1(q[0], 0) * scale;
+    out[1] = e2m1(q[1], 0) * scale;
+    out[2] = e2m1(q[0], 1) * scale;
+    out[3] = e2m1(q[1], 1) * scale;
 }

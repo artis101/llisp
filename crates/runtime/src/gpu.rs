@@ -55,6 +55,9 @@ struct Matvec {
     /// What the first weight's address must be a multiple of: the widest
     /// word the kernel reads from the weights.
     align: usize,
+    /// Whether the source has a `decode16`, which the kernel for batches
+    /// (`mm.metal`) is built on.
+    tiled: bool,
 }
 
 impl Matvec {
@@ -66,6 +69,7 @@ impl Matvec {
             source,
             name,
             align: 1,
+            tiled: false,
         }
     }
 
@@ -76,27 +80,42 @@ impl Matvec {
     const fn align(self, align: usize) -> Matvec {
         Matvec { align, ..self }
     }
+
+    const fn tiled(self) -> Matvec {
+        Matvec {
+            tiled: true,
+            ..self
+        }
+    }
 }
 
 /// The matvec kernel for each weight format that has one.
 #[rustfmt::skip]
 const MATVEC: &[Matvec] = &[
-    Matvec::new(Format::Q8_0, include_str!("../kernels/gpu/q8_0.metal"), "matvec_q8_0"),
-    Matvec::new(Format::F16, include_str!("../kernels/gpu/f16.metal"), "matvec_f16").align(2),
-    Matvec::new(Format::F32, include_str!("../kernels/gpu/f32.metal"), "matvec_f32").align(4),
+    Matvec::new(Format::Q8_0, include_str!("../kernels/gpu/q8_0.metal"), "matvec_q8_0").tiled(),
+    Matvec::new(Format::F16, include_str!("../kernels/gpu/f16.metal"), "matvec_f16").align(2).tiled(),
+    Matvec::new(Format::F32, include_str!("../kernels/gpu/f32.metal"), "matvec_f32").align(4).tiled(),
     // MATVEC-KERNELS: one line per format, added with its shader.
-    Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2),
-    Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4),
-    Matvec::new(Format::Mxfp4, include_str!("../kernels/gpu/mxfp4.metal"), "matvec_mxfp4").prelude(FP4),
-    Matvec::new(Format::Iq1S, include_str!("../kernels/gpu/iq1_s.metal"), "matvec_iq1_s").prelude(include_str!("../kernels/gpu/iq1_s_grid.metal")).align(2),
-    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2),
-    Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2),
-    Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2),
-    Matvec::new(Format::Q4K, include_str!("../kernels/gpu/q4_k.metal"), "matvec_q4_k").align(4),
-    Matvec::new(Format::Q5K, include_str!("../kernels/gpu/q5_k.metal"), "matvec_q5_k").align(4),
-    Matvec::new(Format::Q6K, include_str!("../kernels/gpu/q6_k.metal"), "matvec_q6_k").align(2),
-    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/gpu/iq3_xxs.metal"), "matvec_iq3_xxs").prelude(include_str!("../kernels/gpu/iq3_xxs_grid.metal")).align(2),
+    Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2).tiled(),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
+    Matvec::new(Format::Mxfp4, include_str!("../kernels/gpu/mxfp4.metal"), "matvec_mxfp4").prelude(FP4).tiled(),
+    Matvec::new(Format::Iq1S, include_str!("../kernels/gpu/iq1_s.metal"), "matvec_iq1_s").prelude(include_str!("../kernels/gpu/iq1_s_grid.metal")).align(2).tiled(),
+    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2).tiled(),
+    Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2).tiled(),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2).tiled(),
+    Matvec::new(Format::Q4K, include_str!("../kernels/gpu/q4_k.metal"), "matvec_q4_k").align(4).tiled(),
+    Matvec::new(Format::Q5K, include_str!("../kernels/gpu/q5_k.metal"), "matvec_q5_k").align(4).tiled(),
+    Matvec::new(Format::Q6K, include_str!("../kernels/gpu/q6_k.metal"), "matvec_q6_k").align(2).tiled(),
+    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/gpu/iq3_xxs.metal"), "matvec_iq3_xxs").prelude(include_str!("../kernels/gpu/iq3_xxs_grid.metal")).align(2).tiled(),
 ];
+
+/// The kernel for batches, compiled after a format's own source.
+const MATMAT: &str = include_str!("../kernels/gpu/mm.metal");
+
+/// Inputs to a tile of `mm.metal`, and so to a job of a tiled product.
+pub const TILE_PAIRS: usize = 32;
+const TILE_ROWS: usize = 64;
+const TILE_THREADS: usize = 128;
 
 /// The E2M1 decode MXFP4 and NVFP4 share.
 const FP4: &str = include_str!("../kernels/gpu/fp4.metal");
@@ -115,7 +134,12 @@ struct MatvecParams {
     scale: f32,
     x_stride: u32,
     expert_bytes: u32,
-    first_id: u32,
+    jobs: u32,
+    batch: u32,
+    used: u32,
+    x_step: u32,
+    y_step: u32,
+    row_bytes: u32,
 }
 
 /// The kernels of `graph.metal`, by name.
@@ -125,13 +149,26 @@ const GRAPH: &[&str] = &[
     "depth_mix",
     "control",
     "conv",
+    "conv_keep",
     "store_kv",
     "attend_scores",
     "attend_weights",
     "attend_values",
     "topk",
+    "bucket",
     "situ_at",
     "weighted_sum_at",
+];
+
+/// The kernels of `vit.metal`, the vision encoder's steps, by name. They
+/// run through [`Batch::graph`] as the kernels of `graph.metal` do.
+const VIT: &[&str] = &[
+    "vit_norm",
+    "vit_bias",
+    "vit_add",
+    "vit_rope",
+    "vit_softmax",
+    "vit_merge",
 ];
 
 /// How a graph kernel is spread over the device.
@@ -188,20 +225,48 @@ impl Bound for Weights {
     }
 }
 
-/// Several products of one shape in one dispatch: see `common.metal`.
-pub struct Slots<'a> {
-    pub count: usize,
+/// How one dispatch of products is laid out: see `common.metal`.
+pub struct Shape<'a> {
+    /// Positions in the batch.
+    pub batch: usize,
+    /// Floats from one position's input, and output, to the next's.
+    pub x_step: usize,
+    pub y_step: usize,
+    /// A tile at a time, with the kernel for batches: much faster for
+    /// many positions, and not the matvec kernels' last bits. The format
+    /// must be one [`Gpu::tiles`] has.
+    pub tiled: bool,
+    /// The experts each position chose, when the weights are experts.
+    pub chosen: Option<Chosen<'a>>,
+}
+
+/// A batch's expert work, as the `bucket` kernel grouped it.
+pub struct Chosen<'a> {
+    /// Experts each position chose.
+    pub used: usize,
     /// Floats from one slot's input to the next: 0 when they share it.
     pub x_stride: usize,
     /// Bytes of one expert's matrix.
     pub expert_bytes: usize,
     /// How many experts the weights hold.
     pub experts: usize,
-    /// Where the slots' expert numbers are, as uints: a buffer and an
-    /// offset in floats.
-    pub ids: (&'a Floats, usize),
+    /// The job table, as uints: a buffer, an offset in floats, and the
+    /// most jobs it can have. A tiled product's jobs have at most
+    /// [`TILE_PAIRS`] entries.
+    pub table: (&'a Floats, usize, usize),
     /// One factor per expert.
     pub scales: (&'a Floats, usize),
+}
+
+impl Shape<'_> {
+    /// One product, with one input and one output.
+    pub const ONE: Shape<'static> = Shape {
+        batch: 1,
+        x_step: 0,
+        y_step: 0,
+        tiled: false,
+        chosen: None,
+    };
 }
 
 /// Must match `SituParams` in `moe.metal`.
@@ -304,6 +369,8 @@ pub struct Gpu {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Each format's pipeline and the alignment its weights need.
     matvec: HashMap<Format, (Pipeline, usize)>,
+    /// The kernel for batches, for each format it is built for.
+    matmat: HashMap<Format, Pipeline>,
     other: HashMap<&'static str, Pipeline>,
     /// What a plain matrix is given for `ids` and `scales`.
     zero: Floats,
@@ -340,6 +407,7 @@ impl Gpu {
                 .newCommandQueue()
                 .ok_or_else(|| failed("open", "no command queue"))?;
             let mut matvec = HashMap::new();
+            let mut matmat = HashMap::new();
             for kernel in MATVEC {
                 let source = format!("{}\n{}", kernel.prelude, kernel.source);
                 let pipeline = compile(&device, &source, kernel.name)?;
@@ -350,6 +418,10 @@ impl Gpu {
                     ));
                 }
                 matvec.insert(kernel.format, (pipeline, kernel.align));
+                if kernel.tiled {
+                    let source = format!("{source}\n{MATMAT}");
+                    matmat.insert(kernel.format, compile(&device, &source, "matmat")?);
+                }
             }
             let mut other = HashMap::new();
             for &(source, function) in OTHER {
@@ -358,6 +430,10 @@ impl Gpu {
             let graph = include_str!("../kernels/gpu/graph.metal");
             for &function in GRAPH {
                 other.insert(function, compile(&device, graph, function)?);
+            }
+            let vit = include_str!("../kernels/gpu/vit.metal");
+            for &function in VIT {
+                other.insert(function, compile(&device, vit, function)?);
             }
             let floats = |value: f32| -> Result<Floats> {
                 let raw = device
@@ -372,6 +448,7 @@ impl Gpu {
                 device,
                 queue,
                 matvec,
+                matmat,
                 other,
                 zero,
                 one,
@@ -395,6 +472,12 @@ impl Gpu {
     /// Whether weights in this format can be multiplied here.
     pub fn has(&self, format: Format) -> bool {
         self.matvec.contains_key(&format)
+    }
+
+    /// Whether a batch's products with weights in this format can go a
+    /// tile at a time.
+    pub fn tiles(&self, format: Format) -> bool {
+        self.matmat.contains_key(&format)
     }
 
     /// `len` floats, zeroed.
@@ -506,6 +589,11 @@ pub struct Batch<'g> {
 }
 
 impl Batch<'_> {
+    /// See [`Gpu::tiles`].
+    pub fn tiles(&self, format: Format) -> bool {
+        self.gpu.tiles(format)
+    }
+
     /// `y[y_at..][..rows] = scale * W x[x_at..][..cols]`, where `W` is
     /// `rows` rows of `cols` weights starting `at` bytes into `weights`.
     #[allow(clippy::too_many_arguments)]
@@ -520,21 +608,12 @@ impl Batch<'_> {
         x: (&Floats, usize),
         y: (&Floats, usize),
     ) -> Result<()> {
-        let gpu = self.gpu;
-        let plain = Slots {
-            count: 1,
-            x_stride: 0,
-            expert_bytes: 0,
-            experts: 1,
-            ids: (&gpu.zero, 0),
-            scales: (&gpu.one, 0),
-        };
-        self.products(format, (weights, at), rows, cols, scale, x, y, &plain)
+        self.products(format, (weights, at), rows, cols, scale, x, y, &Shape::ONE)
     }
 
-    /// The same product for each of `slots.count` experts, in one
-    /// dispatch: slot `s` multiplies by the expert `ids[s]` names, and
-    /// its `rows` outputs follow the previous slot's.
+    /// The same product for a batch of positions, in one dispatch: `x`
+    /// and `y` are the first position's, and `shape` says where the
+    /// others' are and, for expert weights, which experts each chose.
     #[allow(clippy::too_many_arguments)]
     pub fn products(
         &mut self,
@@ -545,11 +624,12 @@ impl Batch<'_> {
         scale: f32,
         x: (&Floats, usize),
         y: (&Floats, usize),
-        slots: &Slots,
+        shape: &Shape,
     ) -> Result<()> {
         let what = format.name();
         let (matrix, at) = weights;
-        let Some((pipeline, align)) = self.gpu.matvec.get(&format) else {
+        let gpu = self.gpu;
+        let Some((pipeline, align)) = gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a Metal kernel for this weight format",
             ));
@@ -557,17 +637,43 @@ impl Batch<'_> {
         if !cols.is_multiple_of(format.block_values()) {
             return Err(failed(what, format!("{cols} columns is not whole blocks")));
         }
-        let count = slots.count;
+        let batch = shape.batch;
+        let (used, x_stride, expert_bytes, experts, jobs) = match &shape.chosen {
+            Some(c) => (
+                c.used,
+                c.x_stride,
+                c.expert_bytes,
+                c.experts.max(1),
+                c.table.2,
+            ),
+            None if shape.tiled => (1, 0, 0, 1, batch.div_ceil(TILE_PAIRS)),
+            None => (1, 0, 0, 1, 1),
+        };
+        let tiles = match gpu.matmat.get(&format) {
+            Some(tiles) if shape.tiled => Some(tiles),
+            None if shape.tiled => {
+                return Err(EngineError::NotImplemented(
+                    "a Metal kernel for batches in this weight format",
+                ));
+            }
+            _ => None,
+        };
+        if rows == 0 || batch == 0 || used == 0 || jobs == 0 {
+            return Ok(());
+        }
         // With experts, every one of them must lie inside the weights;
-        // which one a slot reads is only known on the device.
+        // which ones are read is only known on the device.
         let need = rows * format.row_bytes(cols);
-        let experts = slots.experts.max(1);
-        let last_x = x.1 + (count - 1) * slots.x_stride + cols;
-        if at + need.max(experts * slots.expert_bytes) > matrix.bytes()
+        let last_x = x.1 + (batch - 1) * shape.x_step + (used - 1) * x_stride + cols;
+        let last_y = y.1 + (batch - 1) * shape.y_step + used * rows;
+        let table_fits = shape.chosen.as_ref().is_none_or(|c| {
+            c.table.1 + 1 + 3 * jobs + batch * used <= c.table.0.len
+                && c.scales.1 + experts <= c.scales.0.len
+        });
+        if at + need.max(experts * expert_bytes) > matrix.bytes()
             || last_x > x.0.len
-            || y.1 + count * rows > y.0.len
-            || slots.ids.1 + count > slots.ids.0.len
-            || slots.scales.1 + experts > slots.scales.0.len
+            || last_y > y.0.len
+            || !table_fits
         {
             return Err(failed(what, "a buffer is too short for this product"));
         }
@@ -577,18 +683,25 @@ impl Batch<'_> {
                 format!("weights must start on a multiple of {align} bytes"),
             ));
         }
-        if rows == 0 || count == 0 {
-            return Ok(());
-        }
         let params = MatvecParams {
             rows: rows as u32,
             cols: cols as u32,
             scale,
-            x_stride: slots.x_stride as u32,
-            expert_bytes: slots.expert_bytes as u32,
-            first_id: slots.ids.1 as u32,
+            x_stride: x_stride as u32,
+            expert_bytes: expert_bytes as u32,
+            jobs: shape.chosen.as_ref().map_or(u32::MAX, |c| c.table.1 as u32),
+            batch: batch as u32,
+            used: used as u32,
+            x_step: shape.x_step as u32,
+            y_step: shape.y_step as u32,
+            row_bytes: format.row_bytes(cols) as u32,
         };
-        self.encoder.setComputePipelineState(pipeline);
+        let (ids, scales) = match &shape.chosen {
+            Some(c) => (c.table.0, c.scales),
+            None => (&gpu.zero, (&gpu.one, 0)),
+        };
+        self.encoder
+            .setComputePipelineState(tiles.unwrap_or(pipeline));
         // SAFETY: the buffers are alive until the batch has run (the
         // command buffer retains them) and were checked to be long enough;
         // the indices match the kernels; `setBytes` copies `params` now.
@@ -604,22 +717,25 @@ impl Batch<'_> {
                 size_of::<MatvecParams>(),
                 3,
             );
-            self.encoder
-                .setBuffer_offset_atIndex(Some(&slots.ids.0.raw), 0, 4);
+            self.encoder.setBuffer_offset_atIndex(Some(&ids.raw), 0, 4);
             self.encoder.setBuffer_offset_atIndex(
-                Some(&slots.scales.0.raw),
-                slots.scales.1 * size_of::<f32>(),
+                Some(&scales.0.raw),
+                scales.1 * size_of::<f32>(),
                 5,
             );
         }
+        let (grid, threads) = match tiles {
+            Some(_) => ((rows.div_ceil(TILE_ROWS), jobs), TILE_THREADS),
+            None => ((rows * jobs, 1), LANES),
+        };
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
-                width: rows * count,
-                height: 1,
+                width: grid.0,
+                height: grid.1,
                 depth: 1,
             },
             MTLSize {
-                width: LANES,
+                width: threads,
                 height: 1,
                 depth: 1,
             },
@@ -629,8 +745,11 @@ impl Batch<'_> {
 
     /// Runs one kernel of `graph.metal`. `m` and `c` are its working
     /// memory and constants, `extra` its buffers 2 and 3, and `params`
-    /// its parameter struct as 32-bit words. The kernels trust their
-    /// parameters: the caller answers for every offset in them.
+    /// its parameter struct as 32-bit words. It runs for each of
+    /// `spread.0` positions, whose working memories are `spread.1` floats
+    /// apart. The kernels trust their parameters: the caller answers for
+    /// every offset in them.
+    #[allow(clippy::too_many_arguments)]
     pub fn graph(
         &mut self,
         kernel: &'static str,
@@ -639,8 +758,10 @@ impl Batch<'_> {
         extra: [Option<&Floats>; 2],
         params: &[u32],
         grid: Grid,
+        spread: (usize, usize),
     ) {
         let pipeline = &self.gpu.other[kernel];
+        let (depth, step) = (spread.0, spread.1 as u32);
         self.encoder.setComputePipelineState(pipeline);
         // SAFETY: as in `products`; offsets are the caller's to get right.
         unsafe {
@@ -657,26 +778,36 @@ impl Batch<'_> {
                 std::mem::size_of_val(params),
                 4,
             );
+            self.encoder.setBytes_length_atIndex(
+                NonNull::from(&step).cast::<c_void>(),
+                size_of::<u32>(),
+                5,
+            );
         }
         let size = |width| MTLSize {
             width,
             height: 1,
             depth: 1,
         };
+        let deep = |width| MTLSize {
+            width,
+            height: 1,
+            depth,
+        };
         match grid {
             Grid::Groups(groups) => self
                 .encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(LANES)),
+                .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(LANES)),
             Grid::Wide { groups, threads } => self
                 .encoder
-                .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads)),
+                .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(threads)),
             Grid::Plane { width, height } => {
                 let lanes = pipeline.threadExecutionWidth();
                 self.encoder.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width: width.div_ceil(lanes) * lanes,
                         height,
-                        depth: 1,
+                        depth,
                     },
                     size(lanes),
                 );
@@ -684,7 +815,7 @@ impl Batch<'_> {
             Grid::Threads(threads) => {
                 let width = pipeline.threadExecutionWidth();
                 self.encoder.dispatchThreads_threadsPerThreadgroup(
-                    size(threads.div_ceil(width) * width),
+                    deep(threads.div_ceil(width) * width),
                     size(width),
                 );
             }
@@ -884,6 +1015,175 @@ mod tests {
         );
         assert!(y.get()[rows + 2].is_nan(), "wrote after its output");
         worst
+    }
+
+    /// Valid weights for `rows` rows of `cols` in any format with a
+    /// kernel, as bytes.
+    fn any_weights(format: Format, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        match format {
+            Format::F32 => noise(rows * cols, seed)
+                .iter()
+                .flat_map(|&b| ((f32::from(b) - 127.5) / 96.0).to_le_bytes())
+                .collect(),
+            Format::F16 => {
+                let mut weights = noise(rows * cols * 2, seed);
+                for half in weights.chunks_exact_mut(2) {
+                    half[1] = (half[1] & 0x80) | 0x30 | (half[1] & 0x0f);
+                }
+                weights
+            }
+            _ => {
+                let mut weights = blocks(format, rows, cols, seed);
+                weights.truncate(rows * format.row_bytes(cols));
+                weights
+            }
+        }
+    }
+
+    /// Inputs with full 24-bit fractions, so that no sum is exact by
+    /// accident.
+    fn inputs(len: usize, seed: u64) -> Vec<f32> {
+        noise(3 * len, seed)
+            .chunks_exact(3)
+            .map(|b| (u32::from_le_bytes([b[0], b[1], b[2], 0]) as f32 - 8388607.5) / 8388608.0)
+            .collect()
+    }
+
+    /// The kernel for batches against the processor's decoder: a plain
+    /// matrix for more positions than a tile holds, with rows and columns
+    /// that do not fill their last tile; then experts, grouped as the
+    /// `bucket` kernel groups them, one with more pairs than a tile, one
+    /// with few and one with none.
+    fn tiled(format: Format, cols: usize) -> f64 {
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        assert!(
+            gpu.tiles(format),
+            "{} has no kernel for batches",
+            format.name()
+        );
+        let rows = 70;
+        let row_bytes = format.row_bytes(cols);
+        let experts = 3;
+        let weights = any_weights(format, experts * rows, cols, 23);
+        let w = gpu.weights_from(&weights).unwrap();
+        let mut worst = 0.0f64;
+
+        let batch = 37;
+        let (x_step, y_step) = (cols + 5, rows + 3);
+        let input = inputs(batch * x_step, 99);
+        let mut x = gpu.floats(batch * x_step).unwrap();
+        x.set(&input);
+        let mut y = gpu.floats(batch * y_step).unwrap();
+        y.get_mut().fill(f32::NAN);
+        let shape = Shape {
+            batch,
+            x_step,
+            y_step,
+            tiled: true,
+            chosen: None,
+        };
+        let mut run = gpu.batch().unwrap();
+        run.products(format, (&w, 0), rows, cols, 0.5, (&x, 0), (&y, 0), &shape)
+            .unwrap();
+        run.run().unwrap();
+        for b in 0..batch {
+            let got = &y.get()[b * y_step..][..y_step];
+            let input = &input[b * x_step..][..cols];
+            worst = worst.max(compare(format, &weights, cols, input, 0.5, &got[..rows]));
+            assert!(
+                got[rows..].iter().all(|v| v.is_nan()),
+                "wrote past its output"
+            );
+        }
+
+        // Twenty positions of two slots: expert 0 for 35 pairs, expert 2
+        // for the other five.
+        let (batch, used) = (20, 2);
+        let pairs = batch * used;
+        let of = |pair: usize| if pair % 8 == 3 { 2 } else { 0 };
+        let (x_step, y_step) = (used * cols + 1, used * rows + 2);
+        let input = inputs(batch * x_step, 7);
+        let mut x = gpu.floats(batch * x_step).unwrap();
+        x.set(&input);
+        let mut y = gpu.floats(batch * y_step).unwrap();
+        y.get_mut().fill(f32::NAN);
+        let mut scales = gpu.floats(experts).unwrap();
+        scales.set(&[1.0, 3.0, -2.0]);
+        let jobs = 5;
+        let lists = 1 + 3 * jobs;
+        let (mut table, mut entries) = (vec![0u32], Vec::new());
+        for expert in [0, 2] {
+            let mine: Vec<u32> = (0..pairs)
+                .filter(|&p| of(p) == expert)
+                .map(|p| p as u32)
+                .collect();
+            for job in mine.chunks(TILE_PAIRS) {
+                table.extend([
+                    expert as u32,
+                    job.len() as u32,
+                    (lists + entries.len()) as u32,
+                ]);
+                entries.extend_from_slice(job);
+            }
+        }
+        table[0] = (table.len() / 3) as u32;
+        table.resize(lists, 0);
+        table.extend(entries);
+        let mut t = gpu.floats(table.len()).unwrap();
+        for (to, from) in t.get_mut().iter_mut().zip(&table) {
+            *to = f32::from_bits(*from);
+        }
+        let shape = Shape {
+            batch,
+            x_step,
+            y_step,
+            tiled: true,
+            chosen: Some(Chosen {
+                used,
+                x_stride: cols,
+                expert_bytes: rows * row_bytes,
+                experts,
+                table: (&t, 0, jobs),
+                scales: (&scales, 0),
+            }),
+        };
+        let mut run = gpu.batch().unwrap();
+        run.products(format, (&w, 0), rows, cols, 0.5, (&x, 0), (&y, 0), &shape)
+            .unwrap();
+        run.run().unwrap();
+        for pair in 0..pairs {
+            let (b, slot) = (pair / used, pair % used);
+            let expert = of(pair);
+            let got = &y.get()[b * y_step + slot * rows..][..rows];
+            let input = &input[b * x_step + slot * cols..][..cols];
+            let matrix = &weights[expert * rows * row_bytes..][..rows * row_bytes];
+            let scale = 0.5 * scales.get()[expert];
+            worst = worst.max(compare(format, matrix, cols, input, scale, got));
+        }
+        for b in 0..batch {
+            let after = &y.get()[b * y_step + used * rows..][..2];
+            assert!(after.iter().all(|v| v.is_nan()), "wrote past its output");
+        }
+        worst
+    }
+
+    /// Every format with a kernel for batches, at the model's widths and,
+    /// for plain floats, at a width that is not whole tiles.
+    #[test]
+    fn the_kernel_for_batches_matches_the_decoder() {
+        for kernel in MATVEC.iter().filter(|kernel| kernel.tiled) {
+            let format = kernel.format;
+            let cols = match format {
+                Format::F32 => 1200,
+                Format::F16 | Format::Q8_0 => 2304,
+                _ => model_cols(format),
+            };
+            let worst = tiled(format, cols);
+            println!(
+                "{}: in tiles, largest relative error {worst:.2e}",
+                format.name()
+            );
+        }
     }
 
     #[test]

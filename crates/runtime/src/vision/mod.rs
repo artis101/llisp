@@ -21,9 +21,14 @@
 //! An image of `W x H` (after padding) gives `(W / 40) * (H / 40)` rows of
 //! 2304 values, row-major over the merged grid.
 //!
-//! Everything runs on the processor in f32, with the weights expanded to
-//! f32 when the file is opened (about 1.3 GB).
+//! On a Mac with a Metal device the encoder runs there (`device.rs`), on
+//! the file's own weight bytes, one command buffer for the whole image.
+//! Elsewhere, or with `LLISP_CPU` set, it runs on the processor in f32
+//! (`vit.rs`, the definition of the arithmetic), with the weights
+//! expanded to f32 when the file is opened (about 1.3 GB).
 
+#[cfg(target_os = "macos")]
+mod device;
 mod jpeg;
 mod resize;
 mod vit;
@@ -49,6 +54,8 @@ pub enum VisionError {
     Jpeg(String),
     /// The pixels do not describe an image this projector takes.
     Image(String),
+    /// The device failed to run the encoder.
+    Device(String),
 }
 
 impl fmt::Display for VisionError {
@@ -59,6 +66,7 @@ impl fmt::Display for VisionError {
             VisionError::Invalid(why) => write!(f, "vision: {why}"),
             VisionError::Jpeg(why) => write!(f, "jpeg: {why}"),
             VisionError::Image(why) => write!(f, "image: {why}"),
+            VisionError::Device(why) => write!(f, "vision device: {why}"),
         }
     }
 }

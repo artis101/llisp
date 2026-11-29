@@ -264,7 +264,11 @@ fn parity_with_the_reference_projector() {
     };
     let start = Instant::now();
     let projector = Projector::open(&mmproj).unwrap();
-    println!("loaded in {:.2?}", start.elapsed());
+    println!(
+        "loaded in {:.2?}, on the device: {}",
+        start.elapsed(),
+        projector.on_device()
+    );
     for (w, h) in SIZES {
         let case = dir.join(format!("model/vision/{w}x{h}"));
         let rgb8 = std::fs::read(case.join("image.rgb8")).unwrap();
@@ -308,5 +312,101 @@ fn parity_with_the_reference_projector() {
             b.rms_err / b.rms_ref,
             end_to_end == ours
         );
+    }
+}
+
+/// The images the device path is checked on: small generated ones, and
+/// the recordings' pixels where `LLISP_PARITY_DIR` is.
+#[cfg(target_os = "macos")]
+fn device_images() -> Vec<(usize, usize, Vec<u8>)> {
+    let (w, h) = (210, 130);
+    let rgb8 = (0..w * h * 3)
+        .map(|i| {
+            let (x, y, c) = (i / 3 % w, i / 3 / w, i % 3);
+            ((x * 7 + y * 13 + c * 61 + (x * y) % 37) % 256) as u8
+        })
+        .collect();
+    // One pixel: 4 patches, a single output row.
+    let mut images = vec![(w, h, rgb8), (1, 1, vec![200, 30, 90])];
+    if let Some(dir) = env_path("LLISP_PARITY_DIR") {
+        for (w, h) in SIZES {
+            let path = dir.join(format!("model/vision/{w}x{h}/image.rgb8"));
+            images.push((w, h, std::fs::read(path).unwrap()));
+        }
+    }
+    images
+}
+
+/// The device path against the processor's on the same pixels: the
+/// largest difference over the RMS of the processor's rows. Also: the
+/// device's rows do not depend on how many queries go to a block of
+/// attention; and the time of each, after a warm-up run, with the time of
+/// each kind of step when each runs on its own. Run with
+/// `--test-threads=1` for the times to mean anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_device_agrees_with_the_processor() {
+    let Some(mmproj) = env_path("LLISP_MMPROJ") else {
+        println!("skipped: LLISP_MMPROJ not set");
+        return;
+    };
+    let images = device_images();
+    // The processor's rows first, and its 1.3 GB of weights let go
+    // before the device's are loaded.
+    let want: Vec<_> = {
+        let cpu = Projector::load_cpu(&mmproj).unwrap();
+        assert!(!cpu.on_device());
+        images
+            .iter()
+            .map(|(w, h, rgb8)| {
+                let start = Instant::now();
+                let rows = cpu.embed_rgb(*w, *h, rgb8).unwrap();
+                println!("{w}x{h}: the processor took {:.2?}", start.elapsed());
+                rows
+            })
+            .collect()
+    };
+    let start = Instant::now();
+    let projector = Projector::open(&mmproj).unwrap();
+    println!("device path loaded in {:.2?}", start.elapsed());
+    let device = projector.device().expect("this Mac has a Metal device");
+    for ((w, h, rgb8), want) in images.iter().zip(&want) {
+        let (w, h) = (*w, *h);
+        let warm = projector.embed_rgb(w, h, rgb8).unwrap();
+        let start = Instant::now();
+        let got = projector.embed_rgb(w, h, rgb8).unwrap();
+        let took = start.elapsed();
+        assert_eq!(got, warm, "{w}x{h}: two runs differ");
+        assert_eq!((got.rows, got.width), (want.rows, want.width));
+        let a = agreement(&got.data, &want.data, got.width);
+        let ratio = f64::from(a.max_abs) / a.rms_ref;
+        println!(
+            "{w}x{h}: {} rows in {took:.2?} on the device; max abs diff {:.3e} / rms {:.3e} = {ratio:.3e}; rms err / rms {:.3e}; worst row {} cos {:.9}",
+            got.rows,
+            a.max_abs,
+            a.rms_ref,
+            a.rms_err / a.rms_ref,
+            a.worst_row,
+            a.worst_cos,
+        );
+        assert!(ratio < 5e-4, "{w}x{h}: the device disagrees");
+
+        let (pw, ph, planes) = preprocess(w, h, rgb8).unwrap();
+        let mut profile = Vec::new();
+        let start = Instant::now();
+        let profiled = device
+            .embed(&projector.hp, pw, ph, &planes, Some(&mut profile))
+            .unwrap();
+        println!("{w}x{h}: a batch per step, {:.2?} in all:", start.elapsed());
+        for (step, took) in &profile {
+            println!("    {step:<20} {took:>10.2?}");
+        }
+        assert_eq!(profiled, got, "{w}x{h}: a batch per step differs");
+        // Two blocks of queries, the last a partial one, for the smallest.
+        let budget = 64 * projector.hp.n_head * (pw / 20 * (ph / 20) + 1).div_ceil(32) * 32;
+        let blocked = device
+            .embed_with(&projector.hp, pw, ph, &planes, budget, None)
+            .unwrap();
+        assert_eq!(blocked, got, "{w}x{h}: blocks of 64 queries differ");
     }
 }

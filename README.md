@@ -176,11 +176,14 @@ Each of these is a type or a test, not a convention.
 - **The engine runs one model.** It evaluates Inkling 2 Mini
   (`inkling2_loop`) and nothing else. A whole position is one batch on the
   GPU; the processor path is kept as the definition it is checked against.
-  Every weight is read in the format the file stores it in. Speed falls
-  off with context, from 23 positions a second to about 19 at 1,100.
-  Images are projected on the processor, a few seconds each, and their
-  positions are evaluated one at a time. The model's file is pinned in
-  memory. There is no CUDA layer.
+  Every weight is read in the format the file stores it in. A prompt's
+  positions go through the graph up to 256 at a time, about 50 a second
+  on an M4 at short context and about 35 past 2,000 positions, where
+  attention takes over; llama.cpp reaches about 90, in half precision.
+  Generation is one position at a time, about 20 a second, and falls off
+  with context. Images are projected on the GPU, about a second for a
+  1280x720 frame. The model's file is pinned in memory. There is no CUDA
+  layer.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 94 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,

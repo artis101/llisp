@@ -1,12 +1,19 @@
-//! A whole position on the device: the graph of `forward.rs`, encoded as
+//! Whole positions on the device: the graph of `forward.rs`, encoded as
 //! one batch of kernel runs that never returns to the processor in
 //! between.
 //!
 //! This file computes nothing. It lays out where each intermediate vector
-//! lives in the position's working memory and says which kernel fills it
+//! lives in a position's working memory and says which kernel fills it
 //! from which others, in the order `forward.rs` computes them; the two
 //! files are meant to be read side by side. The processor path stays the
 //! definition, and this one is held to it by running both.
+//!
+//! Several positions in a row go through the graph together, each with
+//! its own working memory laid out the same way. Every kernel run then
+//! covers all of them, and a weight matrix is read once for the lot: the
+//! large ones as they are, the experts grouped by which positions chose
+//! them. A position's numbers do not depend on how many it shares the run
+//! with.
 //!
 //! What lives on the device between positions is a sequence's keys and
 //! values, as halves like the reference keeps them, and its convolution
@@ -16,7 +23,7 @@ use llisp_engine::Result;
 
 use super::{Dense, Experts, Layer, Loop, Model, accel::Accel};
 use crate::{
-    gpu::{Batch, Floats, Grid, Slots},
+    gpu::{Batch, Chosen, Floats, Grid, Shape, TILE_PAIRS},
     quant::Format,
 };
 
@@ -26,6 +33,21 @@ const MIX_EPS: f32 = 1e-6;
 
 /// Positions a sequence's caches start with room for.
 const FIRST_CAPACITY: usize = 1024;
+
+/// Floats one layer visit needs for what only it reads: well under this.
+const SCRATCH: usize = 200_000;
+
+/// The most positions that go through the graph together. More of them
+/// share each expert's weights, and each needs its own working memory.
+pub(crate) const MAX_BATCH: usize = 256;
+
+/// From this many positions on, a batch's products go a tile at a time,
+/// unless `LLISP_EXACT` asks for every sum to be added up as it is for a
+/// single position: slower, and the same bits as one position at a time.
+const TILED_FROM: usize = 8;
+
+/// From this many (position, slot) pairs on, so does an expert's work.
+const TILE_FROM: usize = 16;
 
 /// Where one layer's small tensors are in the constants.
 struct LayerConsts {
@@ -67,8 +89,13 @@ pub(crate) struct Graph {
 
 /// What a sequence keeps on the device.
 pub(crate) struct DevState {
-    /// Working memory for one position.
+    /// Working memory: `step` floats for each position of a batch.
     m: Floats,
+    /// How long `m` is between batches.
+    base: usize,
+    step: usize,
+    /// How much of a position's memory holds what later layers read.
+    kept: usize,
     /// Convolution history: per slot, per channel, three floats.
     hist: Floats,
     /// Attention's scratch: a float per head and cached position.
@@ -174,9 +201,15 @@ impl Graph {
                 .map(|_| accel.gpu.floats(FIRST_CAPACITY * hp.kv_width() / 2))
                 .collect()
         };
+        // What outlives a layer visit: the input, every visit's output,
+        // each block's start, the end.
+        let kept = hp.n_embd * (3 + hp.slots() + hp.slots().div_ceil(hp.block));
         Ok(DevState {
-            // A layer visit takes well under 200,000 floats of working memory.
-            m: accel.gpu.floats(hp.slots() * 200_000 + 4 * hp.n_embd)?,
+            // One position can keep every visit's scratch, to be read back.
+            m: accel.gpu.floats(kept + hp.slots() * SCRATCH)?,
+            base: kept + hp.slots() * SCRATCH,
+            step: kept + SCRATCH,
+            kept,
             hist: accel
                 .gpu
                 .floats(hp.slots() * hp.conv_channels() * (hp.n_conv - 1))?,
@@ -202,24 +235,51 @@ impl DevState {
         4 * (self.m.len() + self.hist.len() + caches)
     }
 
-    /// Room for position `pos` in every cache.
-    fn reserve(&mut self, accel: &Accel, pos: usize, kv: usize, heads: usize) -> Result<()> {
-        if pos < self.capacity {
-            return Ok(());
+    /// Lets go of what only a large batch needed.
+    pub(crate) fn release(&mut self, accel: &Accel) -> Result<()> {
+        if self.m.len() > self.base {
+            self.m = accel.gpu.floats(self.base)?;
         }
-        let capacity = self.capacity * 2;
-        for cache in self.k.iter_mut().chain(&mut self.v) {
-            let mut larger = accel.gpu.floats(capacity * kv / 2)?;
-            larger.set(cache.get());
-            *cache = larger;
+        if self.scores.len() > self.capacity * MAX_BATCH {
+            self.scores = accel.gpu.floats(self.capacity)?;
         }
-        self.scores = accel.gpu.floats(capacity * heads)?;
-        self.capacity = capacity;
+        Ok(())
+    }
+
+    /// Room for `count` positions from `pos` on: in every cache, in the
+    /// working memory and in attention's scratch.
+    fn reserve(
+        &mut self,
+        accel: &Accel,
+        pos: usize,
+        count: usize,
+        kv: usize,
+        heads: usize,
+    ) -> Result<()> {
+        let mut capacity = self.capacity;
+        while pos + count > capacity {
+            capacity *= 2;
+        }
+        if capacity > self.capacity {
+            for cache in self.k.iter_mut().chain(&mut self.v) {
+                let mut larger = accel.gpu.floats(capacity * kv / 2)?;
+                larger.get_mut()[..cache.len()].copy_from_slice(cache.get());
+                *cache = larger;
+            }
+            self.capacity = capacity;
+        }
+        if count * self.step > self.m.len() {
+            self.m = accel.gpu.floats(count * self.step)?;
+        }
+        let scores = count * heads * (pos + count);
+        if scores > self.scores.len() {
+            self.scores = accel.gpu.floats(scores.next_power_of_two())?;
+        }
         Ok(())
     }
 }
 
-/// One position being encoded.
+/// A batch of positions being encoded.
 struct Encoder<'a> {
     model: &'a Model,
     graph: &'a Graph,
@@ -229,10 +289,17 @@ struct Encoder<'a> {
     scores: &'a Floats,
     k: &'a [Floats],
     v: &'a [Floats],
-    zero: &'a Floats,
-    one: &'a Floats,
-    /// The next free float of the working memory.
-    next: u32,
+    /// Positions in the batch, and the floats of memory each has.
+    count: usize,
+    step: usize,
+    /// The next free float of what later visits read, and where it ends.
+    kept: u32,
+    kept_end: u32,
+    /// The next free float of what only this visit reads.
+    scratch: u32,
+    /// Whether this batch's products go a tile at a time where they can.
+    tiled: bool,
+    /// The batch's first position.
     pos: usize,
     probes: Option<Vec<Probe>>,
 }
@@ -242,14 +309,35 @@ fn words(float: f32) -> u32 {
 }
 
 impl<'a> Encoder<'a> {
+    /// Memory for something only this layer visit reads.
     fn alloc(&mut self, len: usize) -> u32 {
-        let at = self.next;
-        self.next += len as u32;
-        assert!(
-            self.next as usize <= self.m.len(),
-            "the working memory is full"
-        );
+        let at = self.scratch;
+        self.scratch += len as u32;
+        // One position alone may run on into the rest of the memory, which
+        // is how every visit's intermediates stay readable for a trace.
+        let end = if self.count == 1 {
+            self.m.len()
+        } else {
+            self.step
+        };
+        assert!(self.scratch as usize <= end, "the working memory is full");
         at
+    }
+
+    /// Memory for something later visits read.
+    fn keep(&mut self, len: usize) -> u32 {
+        let at = self.kept;
+        self.kept += len as u32;
+        assert!(self.kept <= self.kept_end, "the kept memory is full");
+        at
+    }
+
+    /// Before a layer visit: what the last one alone read can be written
+    /// over, unless it is to be read back.
+    fn visit(&mut self) {
+        if self.probes.is_none() {
+            self.scratch = self.kept_end;
+        }
     }
 
     fn probe(&mut self, name: &'static str, slot: i32, at: u32, len: usize) {
@@ -266,8 +354,23 @@ impl<'a> Encoder<'a> {
         grid: Grid,
     ) {
         let graph = self.graph;
+        let spread = (self.count, self.step);
         self.batch
-            .graph(kernel, self.m, &graph.c, extra, params, grid);
+            .graph(kernel, self.m, &graph.c, extra, params, grid, spread);
+    }
+
+    /// A kernel that runs once for the whole batch.
+    fn once(
+        &mut self,
+        kernel: &'static str,
+        extra: [Option<&Floats>; 2],
+        params: &[u32],
+        grid: Grid,
+    ) {
+        let graph = self.graph;
+        let spread = (1, self.step);
+        self.batch
+            .graph(kernel, self.m, &graph.c, extra, params, grid, spread);
     }
 
     /// Normalizes `rows` rows of `n` from `src` into `dst`.
@@ -323,10 +426,14 @@ impl<'a> Encoder<'a> {
 
     /// Attention over depth: `queries` outputs of `n_embd`, one after
     /// another. `blocks` are normalized already; `cur` is not.
-    fn mix(&mut self, blocks: &[u32], cur: u32, query: u32, queries: usize) -> u32 {
+    fn mix(&mut self, blocks: &[u32], cur: u32, query: u32, queries: usize, keep: bool) -> u32 {
         let e = self.model.hp.n_embd;
         let current = self.norm(cur, 1, e, false, MIX_EPS, NONE, NONE);
-        let dst = self.alloc(queries * e);
+        let dst = if keep {
+            self.keep(queries * e)
+        } else {
+            self.alloc(queries * e)
+        };
         let mut params = [
             e as u32,
             (blocks.len() + 1) as u32,
@@ -362,7 +469,7 @@ impl<'a> Encoder<'a> {
     /// `W x` with `W` among the constants, as plain floats.
     fn small(&mut self, weight: u32, rows: usize, cols: usize, x: u32) -> u32 {
         let y = self.alloc(rows);
-        let plain = self.plain();
+        let plain = self.plain(Format::F32);
         let graph = self.graph;
         self.batch
             .products(
@@ -379,22 +486,26 @@ impl<'a> Encoder<'a> {
         y
     }
 
-    fn plain(&self) -> Slots<'a> {
-        Slots {
-            count: 1,
-            x_stride: 0,
-            expert_bytes: 0,
-            experts: 1,
-            ids: (self.zero, 0),
-            scales: (self.one, 0),
+    /// Every position's own input and output.
+    fn plain(&self, format: Format) -> Shape<'a> {
+        Shape {
+            batch: self.count,
+            x_step: self.step,
+            y_step: self.step,
+            tiled: self.tiles(format),
+            chosen: None,
         }
+    }
+
+    fn tiles(&self, format: Format) -> bool {
+        self.tiled && self.batch.tiles(format)
     }
 
     /// `W x` with one of the large matrices.
     fn large(&mut self, dense: &Dense, x: u32) -> u32 {
         let y = self.alloc(dense.rows);
         let dev = dense.dev.as_ref().expect("checked when the graph was made");
-        let plain = self.plain();
+        let plain = self.plain(dev.format);
         self.batch
             .products(
                 dev.format,
@@ -445,10 +556,15 @@ impl<'a> Encoder<'a> {
         slot: usize,
         offset: usize,
         add: u32,
+        keep: bool,
     ) -> u32 {
         let model = self.model;
         let hp = &model.hp;
-        let dst = self.alloc(channels);
+        let dst = if keep {
+            self.keep(channels)
+        } else {
+            self.alloc(channels)
+        };
         let per_head = channels / hp.n_head_kv;
         let n = if taps.is_some() { 2 } else { 1 } * hp.n_conv + 1;
         let params = [
@@ -461,9 +577,16 @@ impl<'a> Encoder<'a> {
             (slot * hp.conv_channels() + offset) as u32,
             add,
             words(1.0 / (n as f32).sqrt()),
+            self.count as u32,
         ];
         let hist = self.hist;
         self.run("conv", [Some(hist), None], &params, Grid::Threads(channels));
+        self.once(
+            "conv_keep",
+            [Some(hist), None],
+            &params,
+            Grid::Threads(channels),
+        );
         dst
     }
 
@@ -490,9 +613,35 @@ impl<'a> Encoder<'a> {
             threads: hp.n_expert.next_multiple_of(32),
         };
         self.run("topk", [None, None], &params, wide);
+        // The batch's work, grouped by expert: an expert enough positions
+        // chose goes a tile at a time, the others a row at a time.
+        let pairs = self.count * used;
+        let tiled = self.tiles(layer.gate_up.format) && self.tiles(layer.down.format);
+        let tiles = if tiled {
+            hp.n_expert.min(pairs / TILE_FROM) + pairs / TILE_PAIRS
+        } else {
+            0
+        };
+        let rows = hp.n_expert.min(pairs);
+        let tile_table = self.alloc(1 + 3 * tiles + pairs);
+        let row_table = self.alloc(1 + 3 * rows + pairs);
+        let params = [
+            hp.n_expert as u32,
+            used as u32,
+            self.count as u32,
+            ids,
+            if tiled { TILE_FROM as u32 } else { NONE },
+            TILE_PAIRS as u32,
+            tile_table,
+            tiles as u32,
+            row_table,
+            rows as u32,
+        ];
+        self.once("bucket", [None, None], &params, wide);
+        let table = [(tile_table, tiles), (row_table, rows)];
 
         let gate_up = self.alloc(used * 2 * n_ff);
-        self.chosen(&layer.gate_up, consts.gate_up_scale, ids, (x, 0), gate_up);
+        self.chosen(&layer.gate_up, consts.gate_up_scale, table, (x, 0), gate_up);
         let hidden = self.alloc(used * n_ff);
         let params = [
             used as u32,
@@ -504,7 +653,7 @@ impl<'a> Encoder<'a> {
         ];
         self.run("situ_at", [None, None], &params, Grid::Threads(used * n_ff));
         let down = self.alloc(used * e);
-        self.chosen(&layer.down, consts.down_scale, ids, (hidden, n_ff), down);
+        self.chosen(&layer.down, consts.down_scale, table, (hidden, n_ff), down);
         let out = self.alloc(e);
         let params = [used as u32, e as u32, down, weights, out];
         self.run("weighted_sum_at", [None, None], &params, Grid::Threads(e));
@@ -512,8 +661,15 @@ impl<'a> Encoder<'a> {
         out
     }
 
-    /// One expert tensor applied for each chosen expert.
-    fn chosen(&mut self, experts: &Experts, scale: u32, ids: u32, x: (u32, usize), y: u32) {
+    /// One expert tensor applied for each expert each position chose.
+    fn chosen(
+        &mut self,
+        experts: &Experts,
+        scale: u32,
+        tables: [(u32, usize); 2],
+        x: (u32, usize),
+        y: u32,
+    ) {
         let model = self.model;
         let hp = &model.hp;
         let dev = experts
@@ -521,29 +677,37 @@ impl<'a> Encoder<'a> {
             .as_ref()
             .expect("checked when the graph was made");
         let graph = self.graph;
-        let slots = Slots {
-            count: hp.n_expert_used,
-            x_stride: x.1,
-            expert_bytes: experts.format.expert_bytes(experts.cols, experts.rows),
-            experts: hp.n_expert,
-            ids: (self.m, ids as usize),
-            scales: (&graph.c, scale as usize),
-        };
-        self.batch
-            .products(
-                experts.format,
-                (&dev.weights, 0),
-                experts.rows,
-                experts.cols,
-                1.0,
-                (self.m, x.0 as usize),
-                (self.m, y as usize),
-                &slots,
-            )
-            .expect("a product with the chosen experts");
+        // The tiled jobs, then the others.
+        for (tiled, table) in [true, false].into_iter().zip(tables) {
+            let shape = Shape {
+                chosen: Some(Chosen {
+                    used: hp.n_expert_used,
+                    x_stride: x.1,
+                    expert_bytes: experts.format.expert_bytes(experts.cols, experts.rows),
+                    experts: hp.n_expert,
+                    table: (self.m, table.0 as usize, table.1),
+                    scales: (&graph.c, scale as usize),
+                }),
+                tiled,
+                ..self.plain(experts.format)
+            };
+            self.batch
+                .products(
+                    experts.format,
+                    (&dev.weights, 0),
+                    experts.rows,
+                    experts.cols,
+                    1.0,
+                    (self.m, x.0 as usize),
+                    (self.m, y as usize),
+                    &shape,
+                )
+                .expect("a product with the chosen experts");
+        }
     }
 
-    /// One layer visit: `forward.rs`'s `layer`, step for step.
+    /// One layer visit: `forward.rs`'s `layer`, step for step. What the
+    /// visit before it alone read is written over: see `visit`.
     fn layer(
         &mut self,
         slot: usize,
@@ -564,11 +728,11 @@ impl<'a> Encoder<'a> {
         // Attention inputs, mixed over depth, then the loop's messages.
         let mut inputs = match consts.attn_res_query {
             Some(query) if layer.full => {
-                let mixed = self.mix(blocks, cur, query, 3);
+                let mixed = self.mix(blocks, cur, query, 3, false);
                 [mixed, mixed + e32, mixed + 2 * e32]
             }
             Some(query) => {
-                let mixed = self.mix(blocks, cur, query, 1);
+                let mixed = self.mix(blocks, cur, query, 1, false);
                 [mixed; 3]
             }
             None => [cur; 3],
@@ -607,8 +771,9 @@ impl<'a> Encoder<'a> {
         let v_pre = self.large(&layer.wv, v_in);
         let r = self.large(&layer.rel, q_in);
         let gate = self.large(&layer.gate, q_in);
-        let k = self.conv(k_pre, kv, consts.k_conv, taps.map(|t| t.0), slot, 0, NONE);
-        let v = self.conv(v_pre, kv, consts.v_conv, taps.map(|t| t.1), slot, kv, NONE);
+        let (k_taps, v_taps) = (taps.map(|t| t.0), taps.map(|t| t.1));
+        let k = self.conv(k_pre, kv, consts.k_conv, k_taps, slot, 0, NONE, false);
+        let v = self.conv(v_pre, kv, consts.v_conv, v_taps, slot, kv, NONE, false);
 
         let q = self.norm(q, hp.n_head, d, true, hp.qk_clip, consts.q_clip, NONE);
         let k = self.norm(k, hp.n_head_kv, d, true, hp.qk_clip, NONE, NONE);
@@ -625,7 +790,7 @@ impl<'a> Encoder<'a> {
         // Full layers scale q and r by the logarithm of the position past
         // a floor the context never reaches, so the factor is exactly 1.
         assert!(
-            (self.pos as f32 + 1.0) <= hp.log_scale_floor,
+            ((self.pos + self.count) as f32) <= hp.log_scale_floor,
             "position past the log-scale floor"
         );
         let sinks = self.small(consts.sink, hp.n_head, e, q_in);
@@ -634,7 +799,7 @@ impl<'a> Encoder<'a> {
         self.probe("Vcur", label, v, kv);
         self.probe("Rcur", label, r, hp.n_rel * hp.n_head);
 
-        // This position joins the cache before it is attended to.
+        // The batch joins the cache before any of it attends.
         let (all_keys, all_values) = (self.k, self.v);
         let (keys, values) = (&all_keys[slot], &all_values[slot]);
         let params = [kv as u32, k, v, self.pos as u32];
@@ -644,11 +809,14 @@ impl<'a> Encoder<'a> {
             &params,
             Grid::Threads(kv),
         );
-        let oldest = if layer.full {
-            0
+        // The longest view in the batch is its last position's.
+        let last = self.pos + self.count - 1;
+        let span = if layer.full {
+            last + 1
         } else {
-            (self.pos + 1).saturating_sub(hp.window)
+            (last + 1).min(hp.window)
         };
+        let window = if layer.full { NONE } else { hp.window as u32 };
         let attended = self.alloc(hp.q_width());
         let params = [
             d as u32,
@@ -658,7 +826,7 @@ impl<'a> Encoder<'a> {
             (hp.n_head / hp.n_head_kv) as u32,
             hp.n_head as u32,
             self.pos as u32,
-            oldest as u32,
+            window,
             q,
             r,
             sinks,
@@ -666,11 +834,11 @@ impl<'a> Encoder<'a> {
             consts.rel_bias,
             attended,
             words(1.0 / (d as f32).sqrt()),
+            span as u32,
         ];
         let scores = self.scores;
-        let in_view = self.pos - oldest + 1;
         let per_position = Grid::Plane {
-            width: in_view,
+            width: span,
             height: hp.n_head,
         };
         self.run(
@@ -700,14 +868,16 @@ impl<'a> Encoder<'a> {
         // the one that ends here joins the blocks.
         let starts = ip.is_multiple_of(hp.block);
         let add = if starts { NONE } else { cur };
-        let ffn_inp = self.conv(projected, e, consts.attn_post_conv, None, slot, 2 * kv, add);
+        let post = consts.attn_post_conv;
+        let ffn_inp = self.conv(projected, e, post, None, slot, 2 * kv, add, false);
         if starts {
-            let block = self.norm(cur, 1, e, false, MIX_EPS, NONE, NONE);
+            let block = self.keep(e);
+            self.norm_into(cur, block, 1, e, false, MIX_EPS, NONE, NONE);
             blocks.push(block);
         }
         self.probe("ffn_inp", label, ffn_inp, e);
 
-        let mut x = self.mix(blocks, ffn_inp, consts.ffn_res_query, 1);
+        let mut x = self.mix(blocks, ffn_inp, consts.ffn_res_query, 1, false);
         if let (Some(messages), Some(looped)) = (messages, &consts.looped) {
             x = self.control(x, messages + 3 * e32, looped, 3);
         }
@@ -721,6 +891,7 @@ impl<'a> Encoder<'a> {
             slot,
             2 * kv + e,
             ffn_inp,
+            true,
         );
         self.probe("l_out", label, out, e);
         out
@@ -728,21 +899,29 @@ impl<'a> Encoder<'a> {
 }
 
 impl Model {
-    /// One position on the device. `embedding` is what enters: a token's
-    /// normalized embedding or an image's. Returns the final hidden state.
+    /// A batch of positions on the device, the first at `pos`.
+    /// `embeddings` is what enters, `n_embd` floats for each: a token's
+    /// normalized embedding or an image's. Returns the last position's
+    /// final hidden state.
     pub(crate) fn step_on_device(
         &self,
         graph: &Graph,
         accel: &Accel,
         state: &mut DevState,
         pos: usize,
-        embedding: &[f32],
+        embeddings: &[f32],
         trace: &mut Option<super::Trace>,
     ) -> Result<Vec<f32>> {
         let hp = &self.hp;
         let e = hp.n_embd;
-        state.reserve(accel, pos, hp.kv_width(), hp.n_head)?;
-        state.m.get_mut()[..e].copy_from_slice(embedding);
+        let count = embeddings.len() / e;
+        assert!(count >= 1 && embeddings.len() == count * e);
+        assert!(trace.is_none() || count == 1, "a trace is of one position");
+        state.reserve(accel, pos, count, hp.kv_width(), hp.n_head)?;
+        let step = state.step;
+        for (b, embedding) in embeddings.chunks_exact(e).enumerate() {
+            state.m.get_mut()[b * step..b * step + e].copy_from_slice(embedding);
+        }
         let mut encoder = Encoder {
             model: self,
             graph,
@@ -752,9 +931,12 @@ impl Model {
             scores: &state.scores,
             k: &state.k,
             v: &state.v,
-            zero: accel.gpu.zero(),
-            one: accel.gpu.one(),
-            next: e as u32,
+            count,
+            step,
+            kept: e as u32,
+            kept_end: state.kept as u32,
+            scratch: state.kept as u32,
+            tiled: count >= TILED_FROM && std::env::var_os("LLISP_EXACT").is_none(),
             pos,
             probes: trace.as_ref().map(|_| Vec::new()),
         };
@@ -762,6 +944,7 @@ impl Model {
         let mut cur = 0u32;
         let mut blocks: Vec<u32> = Vec::new();
         for il in 0..start {
+            encoder.visit();
             cur = encoder.layer(il, il, cur, &mut blocks, None);
         }
         // Every pass over the core starts again from here; see
@@ -778,6 +961,7 @@ impl Model {
                 blocks = prelude_blocks.clone();
             }
             for ip in start..end {
+                encoder.visit();
                 if pass == 0 {
                     cur = encoder.layer(ip, ip, cur, &mut blocks, None);
                     continue;
@@ -787,15 +971,27 @@ impl Model {
                     .looped
                     .as_ref()
                     .expect("a core layer loops");
-                let messages = encoder.mix(&bank, bank_out, looped.msg_query, 4);
+                let messages = encoder.mix(&bank, bank_out, looped.msg_query, 4, false);
                 cur = encoder.layer(slot, ip, cur, &mut blocks, Some(messages));
             }
         }
         for il in end..hp.n_layer {
+            encoder.visit();
             cur = encoder.layer(il, il, cur, &mut blocks, None);
         }
-        let mixed = encoder.mix(&blocks, cur, graph.output_res_query, 1);
-        let hidden = encoder.norm(mixed, 1, e, false, hp.rms_eps, NONE, graph.output_norm);
+        encoder.visit();
+        let mixed = encoder.mix(&blocks, cur, graph.output_res_query, 1, true);
+        let hidden = encoder.keep(e);
+        encoder.norm_into(
+            mixed,
+            hidden,
+            1,
+            e,
+            false,
+            hp.rms_eps,
+            NONE,
+            graph.output_norm,
+        );
         encoder.probe("result_norm", -1, hidden, e);
 
         let Encoder { batch, probes, .. } = encoder;
@@ -806,6 +1002,7 @@ impl Model {
                 trace(name, slot, &m[at as usize..at as usize + len]);
             }
         }
-        Ok(m[hidden as usize..hidden as usize + e].to_vec())
+        let at = (count - 1) * step + hidden as usize;
+        Ok(m[at..at + e].to_vec())
     }
 }

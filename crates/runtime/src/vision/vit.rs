@@ -1,5 +1,6 @@
 //! The encoder graph (`mtmd_graph_inkling2v`) and the projector after it,
-//! on the processor in f32.
+//! on the processor in f32: the definition of the arithmetic, which the
+//! device path (`device.rs`) follows.
 //!
 //! Every position goes through each weight matrix at once, so the work is
 //! matrix products, spread over the cores in blocks of rows and columns.
@@ -73,6 +74,18 @@ struct Block {
 /// A loaded projector. Shared freely: embedding keeps no state.
 pub struct Projector {
     pub hp: Hparams,
+    weights: Held,
+}
+
+/// Where the projector's weights are, and so where it runs.
+enum Held {
+    Host(Host),
+    #[cfg(target_os = "macos")]
+    Device(super::device::Device),
+}
+
+/// The weights expanded to f32, for the processor.
+struct Host {
     patch: Linear,
     /// `pos_side * pos_side` rows of `n_embd`, x fastest.
     pos: Vec<f32>,
@@ -328,16 +341,16 @@ impl Norm {
 /// The rotations of the 2D RoPE for every position: for each, the cosines
 /// and sines of the `x` (first half of a head) and `y` (second half)
 /// angles, `half / 2` frequencies each.
-struct Rope {
+pub(super) struct Rope {
     pairs: usize,
     /// Per position: `[cos_x, sin_x, cos_y, sin_y]`, `pairs` each.
-    table: Vec<f32>,
+    pub(super) table: Vec<f32>,
 }
 
 impl Rope {
     /// Positions as the reference numbers them: 0 for the class token,
     /// then `(x + 1, y + 1)` for each patch, x fastest.
-    fn new(pw: usize, ph: usize, head_dim: usize, theta_base: f32) -> Rope {
+    pub(super) fn new(pw: usize, ph: usize, head_dim: usize, theta_base: f32) -> Rope {
         let pairs = head_dim / 4;
         let n_dims = (head_dim / 2) as f32;
         let theta_scale = theta_base.powf(-2.0 / n_dims);
@@ -386,7 +399,13 @@ impl Rope {
 /// The learned `side x side` position table resized to `pw x ph` with
 /// plain bilinear interpolation, half-pixel centres, as
 /// `ggml_interpolate(..., GGML_SCALE_MODE_BILINEAR)` computes it.
-fn resize_positions(table: &[f32], side: usize, width: usize, pw: usize, ph: usize) -> Vec<f32> {
+pub(super) fn resize_positions(
+    table: &[f32],
+    side: usize,
+    width: usize,
+    pw: usize,
+    ph: usize,
+) -> Vec<f32> {
     if pw == side && ph == side {
         return table.to_vec();
     }
@@ -419,21 +438,22 @@ fn resize_positions(table: &[f32], side: usize, width: usize, pw: usize, ph: usi
     out
 }
 
-/// Reads tensors out of the file, expanded to f32.
-struct Loader<'a> {
-    gguf: &'a Gguf,
+/// Reads tensors out of the file.
+pub(super) struct Loader<'a> {
+    pub(super) gguf: &'a Gguf,
 }
 
 impl Loader<'_> {
-    fn info(&self, name: &str) -> Result<&TensorInfo> {
+    pub(super) fn info(&self, name: &str) -> Result<&TensorInfo> {
         match self.gguf.tensor(name) {
             Some(info) => Ok(info),
             None => invalid(format!("tensor `{name}` is missing")),
         }
     }
 
-    /// Every value of a tensor whose ggml dimensions are `dims`.
-    fn floats(&self, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+    /// The bytes of a tensor whose ggml dimensions are `dims`, as the file
+    /// stores them, and their format.
+    pub(super) fn raw(&self, name: &str, dims: &[usize]) -> Result<(Format, Vec<u8>)> {
         let info = self.info(name)?;
         let want: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
         if info.dims != want {
@@ -457,6 +477,15 @@ impl Loader<'_> {
         if bytes.len() != blocks * format.block_bytes() {
             return invalid(format!("tensor `{name}` has {} bytes", bytes.len()));
         }
+        Ok((format, bytes))
+    }
+
+    /// Every value of a tensor whose ggml dimensions are `dims`, expanded
+    /// to f32.
+    pub(super) fn floats(&self, name: &str, dims: &[usize]) -> Result<Vec<f32>> {
+        let (format, bytes) = self.raw(name, dims)?;
+        let len: usize = dims.iter().product();
+        let blocks = len / format.block_values();
         let mut out = vec![0.0f32; len];
         let per = blocks.div_ceil(threads()).max(1);
         std::thread::scope(|scope| {
@@ -493,56 +522,163 @@ impl Loader<'_> {
     }
 }
 
-impl Projector {
-    /// Loads the projector from an mmproj GGUF file.
-    pub fn load(path: &Path) -> Result<Projector> {
-        let gguf = Gguf::open(path)?;
-        let arch = gguf.string("general.architecture").unwrap_or_default();
-        if arch != "clip" {
-            return invalid(format!("architecture `{arch}` is not `clip`"));
+/// The numbers of the file at `gguf`, checked to be a projector this
+/// runtime evaluates.
+fn read_hparams(gguf: &Gguf) -> Result<Hparams> {
+    let arch = gguf.string("general.architecture").unwrap_or_default();
+    if arch != "clip" {
+        return invalid(format!("architecture `{arch}` is not `clip`"));
+    }
+    let kind = gguf
+        .string("clip.projector_type")
+        .or_else(|| gguf.string("clip.vision.projector_type"))
+        .unwrap_or_default();
+    if kind != PROJECTOR_TYPE {
+        return invalid(format!("projector type `{kind}` is not `{PROJECTOR_TYPE}`"));
+    }
+    let int = |key: &str| -> Result<usize> {
+        match gguf.integer(&format!("clip.vision.{key}")) {
+            Some(value) => Ok(value as usize),
+            None => invalid(format!("`clip.vision.{key}` is missing")),
         }
-        let kind = gguf
-            .string("clip.projector_type")
-            .or_else(|| gguf.string("clip.vision.projector_type"))
-            .unwrap_or_default();
-        if kind != PROJECTOR_TYPE {
-            return invalid(format!("projector type `{kind}` is not `{PROJECTOR_TYPE}`"));
-        }
-        let int = |key: &str| -> Result<usize> {
-            match gguf.integer(&format!("clip.vision.{key}")) {
-                Some(value) => Ok(value as usize),
-                None => invalid(format!("`clip.vision.{key}` is missing")),
+    };
+    let eps = gguf
+        .get("clip.vision.attention.layer_norm_epsilon")
+        .and_then(|v| v.as_f64())
+        .map_or(1e-5, |v| v as f32);
+    let loader = Loader { gguf };
+    let pos_info = loader.info("v.position_embd.weight")?;
+    let n_pos = pos_info.dim(1) as usize;
+    let pos_side = (n_pos as f64).sqrt() as usize;
+    let hp = Hparams {
+        n_embd: int("embedding_length")?,
+        n_head: int("attention.head_count")?,
+        n_layer: int("block_count")?,
+        n_ff: int("feed_forward_length")?,
+        patch: int("patch_size")?,
+        merge: int("spatial_merge_size")?,
+        eps,
+        proj_dim: int("projection_dim")?,
+        pos_side,
+        rope_theta: 10000.0,
+    };
+    if hp.patch * hp.merge != ALIGN
+        || hp.merge != 2
+        || pos_side * pos_side != n_pos
+        || hp.n_head == 0
+        || !hp.n_embd.is_multiple_of(hp.n_head)
+        || !hp.head_dim().is_multiple_of(4)
+    {
+        return invalid("the file's dimensions are not ones this runtime evaluates");
+    }
+    let unused = [
+        "v.post_ln.weight",
+        "v.patch_embd.bias",
+        "mm.1.bias",
+        "mm.2.bias",
+    ];
+    if unused.iter().any(|name| gguf.tensor(name).is_some()) {
+        return invalid("the file has tensors this graph does not use");
+    }
+    Ok(hp)
+}
+
+/// The class token with its position vector added.
+pub(super) fn class_token(loader: &Loader, e: usize) -> Result<Vec<f32>> {
+    let mut class = loader.floats("v.class_embd", &[e])?;
+    for (c, pe) in class
+        .iter_mut()
+        .zip(loader.floats("v.class_position_embd.weight", &[e])?)
+    {
+        *c += pe;
+    }
+    Ok(class)
+}
+
+/// The pixels of each 20x20 patch (`p` a side) of planar `[3][h][w]`
+/// pixels, patch after patch with x fastest: channel, then row, then
+/// column within a patch, as the convolution's weights are laid out.
+pub(super) fn patch_columns(planes: &[f32], w: usize, h: usize, p: usize, cols: &mut [f32]) {
+    let (gw, gh) = (w / p, h / p);
+    let k = 3 * p * p;
+    for py in 0..gh {
+        for px in 0..gw {
+            let out = &mut cols[(py * gw + px) * k..(py * gw + px + 1) * k];
+            for c in 0..3 {
+                for ky in 0..p {
+                    let from = c * w * h + (py * p + ky) * w + px * p;
+                    out[(c * p + ky) * p..(c * p + ky + 1) * p]
+                        .copy_from_slice(&planes[from..from + p]);
+                }
             }
-        };
-        let eps = gguf
-            .get("clip.vision.attention.layer_norm_epsilon")
-            .and_then(|v| v.as_f64())
-            .map_or(1e-5, |v| v as f32);
-        let loader = Loader { gguf: &gguf };
-        let pos_info = loader.info("v.position_embd.weight")?;
-        let n_pos = pos_info.dim(1) as usize;
-        let pos_side = (n_pos as f64).sqrt() as usize;
-        let hp = Hparams {
-            n_embd: int("embedding_length")?,
-            n_head: int("attention.head_count")?,
-            n_layer: int("block_count")?,
-            n_ff: int("feed_forward_length")?,
-            patch: int("patch_size")?,
-            merge: int("spatial_merge_size")?,
-            eps,
-            proj_dim: int("projection_dim")?,
-            pos_side,
-            rope_theta: 10000.0,
-        };
-        if hp.patch * hp.merge != ALIGN
-            || hp.merge != 2
-            || pos_side * pos_side != n_pos
-            || hp.n_head == 0
-            || !hp.n_embd.is_multiple_of(hp.n_head)
-            || !hp.head_dim().is_multiple_of(4)
-        {
-            return invalid("the file's dimensions are not ones this runtime evaluates");
         }
+    }
+}
+
+impl Projector {
+    /// Loads the projector from an mmproj GGUF file, onto the device when
+    /// there is one that takes the file's formats, unless `LLISP_CPU` is
+    /// set; on the processor otherwise.
+    pub fn load(path: &Path) -> Result<Projector> {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("LLISP_CPU").is_none() {
+            let gguf = Gguf::open(path)?;
+            let hp = read_hparams(&gguf)?;
+            if let Some(device) = super::device::Device::load(&Loader { gguf: &gguf }, &hp)? {
+                return Ok(Projector {
+                    hp,
+                    weights: Held::Device(device),
+                });
+            }
+        }
+        Projector::load_cpu(path)
+    }
+
+    /// Loads the projector onto the processor, whatever devices there are.
+    pub fn load_cpu(path: &Path) -> Result<Projector> {
+        let gguf = Gguf::open(path)?;
+        let hp = read_hparams(&gguf)?;
+        let host = Host::load(&Loader { gguf: &gguf }, &hp)?;
+        Ok(Projector {
+            hp,
+            weights: Held::Host(host),
+        })
+    }
+
+    /// Whether embedding runs on the device.
+    pub fn on_device(&self) -> bool {
+        !matches!(self.weights, Held::Host(_))
+    }
+
+    /// Embeds `width x height` RGB pixels (three bytes each, row after
+    /// row): the rows the language model reads in the image's place.
+    pub fn embed_rgb(&self, width: usize, height: usize, rgb8: &[u8]) -> Result<Embeddings> {
+        let (pw, ph, planes) = preprocess(width, height, rgb8)?;
+        self.embed_planes(pw, ph, &planes)
+    }
+
+    /// The graph on preprocessed pixels: planar, `[3][h][w]`, both sides
+    /// multiples of [`ALIGN`].
+    pub(super) fn embed_planes(&self, w: usize, h: usize, planes: &[f32]) -> Result<Embeddings> {
+        match &self.weights {
+            Held::Host(host) => Ok(host.embed(&self.hp, w, h, planes)),
+            #[cfg(target_os = "macos")]
+            Held::Device(device) => device.embed(&self.hp, w, h, planes, None),
+        }
+    }
+
+    /// The device path's weights, for the device tests.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn device(&self) -> Option<&super::device::Device> {
+        match &self.weights {
+            Held::Device(device) => Some(device),
+            Held::Host(_) => None,
+        }
+    }
+}
+
+impl Host {
+    fn load(loader: &Loader, hp: &Hparams) -> Result<Host> {
         let e = hp.n_embd;
         let mut blocks = Vec::with_capacity(hp.n_layer);
         for i in 0..hp.n_layer {
@@ -574,19 +710,10 @@ impl Projector {
                 ls2: loader.floats(&name("ls2.weight"), &[e])?,
             });
         }
-        if gguf.tensor("v.post_ln.weight").is_some() || gguf.tensor("v.patch_embd.bias").is_some() {
-            return invalid("the file has tensors this graph does not use");
-        }
         let p = hp.patch;
-        let mut class = loader.floats("v.class_embd", &[e])?;
-        for (c, pe) in class
-            .iter_mut()
-            .zip(loader.floats("v.class_position_embd.weight", &[e])?)
-        {
-            *c += pe;
-        }
         let merged = e * hp.merge * hp.merge;
-        Ok(Projector {
+        let n_pos = hp.pos_side * hp.pos_side;
+        Ok(Host {
             patch: Linear {
                 rows: e,
                 cols: 3 * p * p,
@@ -594,46 +721,24 @@ impl Projector {
                 b: None,
             },
             pos: loader.floats("v.position_embd.weight", &[e, n_pos])?,
-            class,
+            class: class_token(loader, e)?,
             pre_ln: loader.norm("v.pre_ln", e)?,
             blocks,
             mm1: loader.linear("mm.1", merged, merged, false)?,
             mm2: loader.linear("mm.2", merged, hp.proj_dim, false)?,
-            hp,
         })
     }
 
-    /// Embeds `width x height` RGB pixels (three bytes each, row after
-    /// row): the rows the language model reads in the image's place.
-    pub fn embed_rgb(&self, width: usize, height: usize, rgb8: &[u8]) -> Result<Embeddings> {
-        let (pw, ph, planes) = preprocess(width, height, rgb8)?;
-        Ok(self.embed_planes(pw, ph, &planes))
-    }
-
-    /// The graph on preprocessed pixels: planar, `[3][h][w]`, both sides
-    /// multiples of [`ALIGN`].
-    pub(super) fn embed_planes(&self, w: usize, h: usize, planes: &[f32]) -> Embeddings {
-        let hp = &self.hp;
+    /// The graph on preprocessed pixels, as [`Projector::embed_planes`].
+    fn embed(&self, hp: &Hparams, w: usize, h: usize, planes: &[f32]) -> Embeddings {
         let (e, p) = (hp.n_embd, hp.patch);
         let (gw, gh) = (w / p, h / p);
         let n_patches = gw * gh;
         let n = n_patches + 1;
 
         // Patch embedding: a 20x20 stride-20 convolution as a product.
-        let k = 3 * p * p;
-        let mut cols = vec![0.0f32; n_patches * k];
-        for py in 0..gh {
-            for px in 0..gw {
-                let out = &mut cols[(py * gw + px) * k..(py * gw + px + 1) * k];
-                for c in 0..3 {
-                    for ky in 0..p {
-                        let from = c * w * h + (py * p + ky) * w + px * p;
-                        out[(c * p + ky) * p..(c * p + ky + 1) * p]
-                            .copy_from_slice(&planes[from..from + p]);
-                    }
-                }
-            }
-        }
+        let mut cols = vec![0.0f32; n_patches * 3 * p * p];
+        patch_columns(planes, w, h, p, &mut cols);
         let patches = self.patch.forward(&cols, n_patches, false);
         drop(cols);
         let pos = resize_positions(&self.pos, hp.pos_side, e, gw, gh);
@@ -648,7 +753,7 @@ impl Projector {
         for block in &self.blocks {
             let cur = block.ln1.apply(&h_, hp.eps);
             let qkv = block.qkv.forward(&cur, n, false);
-            let attn = self.attention(&qkv, n, &rope);
+            let attn = attention(hp, &qkv, n, &rope);
             drop(qkv);
             let a = block.out.forward(&attn, n, false);
             for (i, (hv, av)) in h_.iter_mut().zip(&a).enumerate() {
@@ -684,70 +789,70 @@ impl Projector {
             data,
         }
     }
+}
 
-    /// Full (unmasked) multi-head attention over all `n` positions, with
-    /// the 2D rotation on queries and keys. `qkv` holds each position's
-    /// Q, K and V; the result is each position's heads side by side.
-    fn attention(&self, qkv: &[f32], n: usize, rope: &Rope) -> Vec<f32> {
-        let (e, heads) = (self.hp.n_embd, self.hp.n_head);
-        let d = self.hp.head_dim();
-        let scale = 1.0 / (d as f32).sqrt();
-        // Per head: Q and K as `n x d`, rotated; V transposed, `d x n`.
-        let per_head = parallel(heads, |hd| {
-            let mut q = vec![0.0f32; n * d];
-            let mut k = vec![0.0f32; n * d];
-            let mut vt = vec![0.0f32; d * n];
-            for s in 0..n {
-                let row = &qkv[s * 3 * e..(s + 1) * 3 * e];
-                let qs = &mut q[s * d..(s + 1) * d];
-                qs.copy_from_slice(&row[hd * d..(hd + 1) * d]);
-                rope.apply(s, qs);
-                let ks = &mut k[s * d..(s + 1) * d];
-                ks.copy_from_slice(&row[e + hd * d..e + (hd + 1) * d]);
-                rope.apply(s, ks);
-                for (i, &v) in row[2 * e + hd * d..2 * e + (hd + 1) * d].iter().enumerate() {
-                    vt[i * n + s] = v;
-                }
-            }
-            (q, k, vt)
-        });
-        const QUERIES: usize = 32;
-        let q_blocks = n.div_ceil(QUERIES);
-        let outs = parallel(heads * q_blocks, |t| {
-            let (hd, qb) = (t / q_blocks, t % q_blocks);
-            let (q, k, vt) = &per_head[hd];
-            let q0 = qb * QUERIES;
-            let qn = QUERIES.min(n - q0);
-            let mut scores = vec![0.0f32; qn * n];
-            gemm_nt(&q[q0 * d..(q0 + qn) * d], qn, k, n, d, &mut scores);
-            for row in scores.chunks_exact_mut(n) {
-                let mut max = f32::NEG_INFINITY;
-                for v in row.iter_mut() {
-                    *v *= scale;
-                    max = max.max(*v);
-                }
-                let mut sum = 0.0f64;
-                for v in row.iter_mut() {
-                    *v = (*v - max).exp();
-                    sum += f64::from(*v);
-                }
-                let inv = (1.0 / sum) as f32;
-                for v in row.iter_mut() {
-                    *v *= inv;
-                }
-            }
-            let mut out = vec![0.0f32; qn * d];
-            gemm_nt(&scores, qn, vt, d, n, &mut out);
-            out
-        });
-        let mut y = vec![0.0f32; n * e];
-        for (t, out) in outs.into_iter().enumerate() {
-            let (hd, qb) = (t / q_blocks, t % q_blocks);
-            for (i, row) in out.chunks_exact(d).enumerate() {
-                let s = qb * QUERIES + i;
-                y[s * e + hd * d..s * e + (hd + 1) * d].copy_from_slice(row);
+/// Full (unmasked) multi-head attention over all `n` positions, with
+/// the 2D rotation on queries and keys. `qkv` holds each position's
+/// Q, K and V; the result is each position's heads side by side.
+fn attention(hp: &Hparams, qkv: &[f32], n: usize, rope: &Rope) -> Vec<f32> {
+    let (e, heads) = (hp.n_embd, hp.n_head);
+    let d = hp.head_dim();
+    let scale = 1.0 / (d as f32).sqrt();
+    // Per head: Q and K as `n x d`, rotated; V transposed, `d x n`.
+    let per_head = parallel(heads, |hd| {
+        let mut q = vec![0.0f32; n * d];
+        let mut k = vec![0.0f32; n * d];
+        let mut vt = vec![0.0f32; d * n];
+        for s in 0..n {
+            let row = &qkv[s * 3 * e..(s + 1) * 3 * e];
+            let qs = &mut q[s * d..(s + 1) * d];
+            qs.copy_from_slice(&row[hd * d..(hd + 1) * d]);
+            rope.apply(s, qs);
+            let ks = &mut k[s * d..(s + 1) * d];
+            ks.copy_from_slice(&row[e + hd * d..e + (hd + 1) * d]);
+            rope.apply(s, ks);
+            for (i, &v) in row[2 * e + hd * d..2 * e + (hd + 1) * d].iter().enumerate() {
+                vt[i * n + s] = v;
             }
         }
-        y
+        (q, k, vt)
+    });
+    const QUERIES: usize = 32;
+    let q_blocks = n.div_ceil(QUERIES);
+    let outs = parallel(heads * q_blocks, |t| {
+        let (hd, qb) = (t / q_blocks, t % q_blocks);
+        let (q, k, vt) = &per_head[hd];
+        let q0 = qb * QUERIES;
+        let qn = QUERIES.min(n - q0);
+        let mut scores = vec![0.0f32; qn * n];
+        gemm_nt(&q[q0 * d..(q0 + qn) * d], qn, k, n, d, &mut scores);
+        for row in scores.chunks_exact_mut(n) {
+            let mut max = f32::NEG_INFINITY;
+            for v in row.iter_mut() {
+                *v *= scale;
+                max = max.max(*v);
+            }
+            let mut sum = 0.0f64;
+            for v in row.iter_mut() {
+                *v = (*v - max).exp();
+                sum += f64::from(*v);
+            }
+            let inv = (1.0 / sum) as f32;
+            for v in row.iter_mut() {
+                *v *= inv;
+            }
+        }
+        let mut out = vec![0.0f32; qn * d];
+        gemm_nt(&scores, qn, vt, d, n, &mut out);
+        out
+    });
+    let mut y = vec![0.0f32; n * e];
+    for (t, out) in outs.into_iter().enumerate() {
+        let (hd, qb) = (t / q_blocks, t % q_blocks);
+        for (i, row) in out.chunks_exact(d).enumerate() {
+            let s = qb * QUERIES + i;
+            y[s * e + hd * d..s * e + (hd + 1) * d].copy_from_slice(row);
+        }
     }
+    y
 }

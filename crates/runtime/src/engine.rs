@@ -242,26 +242,53 @@ impl Loaded {
         Ok(rows)
     }
 
-    fn step(&mut self, item: Item) -> Result<()> {
-        let hidden = match &item {
-            Item::Token(id) => self.model.step(&mut self.state, Input::Token(*id), None),
-            Item::Image { id, row } => {
-                let rows =
-                    self.images.get(id).cloned().ok_or_else(|| {
-                        backend("an image left the cache while it was being read")
-                    })?;
-                let e = self.model.hp.n_embd;
-                let at = *row as usize * e;
-                self.model
-                    .step(&mut self.state, Input::Embedding(&rows[at..at + e]), None)
+    /// Evaluates the next items of the sequence, some blocks at a time:
+    /// positions that go through the model together are much faster than
+    /// one after another, the more so the more of them there are.
+    fn extend(&mut self, items: &[Item]) -> Result<()> {
+        let end = Item::Token(self.end_message);
+        // A block's end is where two prompts most often part ways, and a
+        // mark records the state where a run through the model stopped:
+        // so a run is whole blocks, as many short ones as make it worth
+        // it, and its end is marked.
+        let mut runs: Vec<&[Item]> = Vec::new();
+        let (mut from, mut to) = (0, 0);
+        for block in items.split_inclusive(|item| *item == end) {
+            if to > from && to - from + block.len() > RUN {
+                runs.push(&items[from..to]);
+                from = to;
             }
-        };
-        self.hidden = Some(hidden);
-        // The end of a block is where two prompts most often part ways.
-        if item == Item::Token(self.end_message) {
-            self.mark();
+            to += block.len();
         }
-        self.seq.push(item);
+        runs.push(&items[from..to]);
+        for block in runs.into_iter().filter(|run| !run.is_empty()) {
+            let images: Vec<Arc<Vec<f32>>> = block
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Image { id, .. } => Some(self.images.get(id).cloned()),
+                    Item::Token(_) => None,
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| backend("an image left the cache while it was being read"))?;
+            let e = self.model.hp.n_embd;
+            let mut images = images.iter();
+            let inputs: Vec<Input> = block
+                .iter()
+                .map(|item| match item {
+                    Item::Token(id) => Input::Token(*id),
+                    Item::Image { row, .. } => {
+                        let rows = images.next().expect("one per image item");
+                        let at = *row as usize * e;
+                        Input::Embedding(&rows[at..at + e])
+                    }
+                })
+                .collect();
+            self.hidden = Some(self.model.steps(&mut self.state, &inputs));
+            self.seq.extend_from_slice(block);
+            if block.last() == Some(&end) {
+                self.mark();
+            }
+        }
         Ok(())
     }
 
@@ -318,13 +345,15 @@ impl Loaded {
         let kept = self.state.pos();
         self.seq.truncate(kept);
         self.hidden = None;
-        for item in &items[kept..] {
-            self.step(item.clone())?;
-        }
+        self.extend(&items[kept..])?;
         self.mark();
         Ok(kept as u32)
     }
 }
+
+/// Positions the engine aims to give the model at a time, when the
+/// blocks are short enough to choose.
+const RUN: usize = 256;
 
 /// The project's own engine.
 pub struct EdgeRuntime {
