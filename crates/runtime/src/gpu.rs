@@ -371,6 +371,8 @@ pub struct Gpu {
     matvec: HashMap<Format, (Pipeline, usize)>,
     /// The kernel for batches, for each format it is built for.
     matmat: HashMap<Format, Pipeline>,
+    /// The same in half precision, when the device was opened with it.
+    matmat_half: HashMap<Format, Pipeline>,
     other: HashMap<&'static str, Pipeline>,
     /// What a plain matrix is given for `ids` and `scales`.
     zero: Floats,
@@ -399,7 +401,15 @@ fn compile(
 
 impl Gpu {
     /// Open the default device and compile every kernel.
+    ///
+    /// With `LLISP_HALF` set, the kernel for batches is also built in half
+    /// precision, for a [`Batch`] that asks for it.
     pub fn new() -> Result<Gpu> {
+        Gpu::open(std::env::var_os("LLISP_HALF").is_some())
+    }
+
+    /// The same, saying whether to build the half-precision kernels.
+    pub fn open(half: bool) -> Result<Gpu> {
         autoreleasepool(|_| {
             let device = MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| failed("open", "this machine has no Metal device"))?;
@@ -408,6 +418,7 @@ impl Gpu {
                 .ok_or_else(|| failed("open", "no command queue"))?;
             let mut matvec = HashMap::new();
             let mut matmat = HashMap::new();
+            let mut matmat_half = HashMap::new();
             for kernel in MATVEC {
                 let source = format!("{}\n{}", kernel.prelude, kernel.source);
                 let pipeline = compile(&device, &source, kernel.name)?;
@@ -421,6 +432,11 @@ impl Gpu {
                 if kernel.tiled {
                     let source = format!("{source}\n{MATMAT}");
                     matmat.insert(kernel.format, compile(&device, &source, "matmat")?);
+                    if half {
+                        let source = format!("#define TILE_HALF 1\n{source}");
+                        let pipeline = compile(&device, &source, "matmat")?;
+                        matmat_half.insert(kernel.format, pipeline);
+                    }
                 }
             }
             let mut other = HashMap::new();
@@ -449,6 +465,7 @@ impl Gpu {
                 queue,
                 matvec,
                 matmat,
+                matmat_half,
                 other,
                 zero,
                 one,
@@ -478,6 +495,11 @@ impl Gpu {
     /// tile at a time.
     pub fn tiles(&self, format: Format) -> bool {
         self.matmat.contains_key(&format)
+    }
+
+    /// Whether the half-precision kernels were built.
+    pub fn has_half(&self) -> bool {
+        !self.matmat_half.is_empty()
     }
 
     /// `len` floats, zeroed.
@@ -577,6 +599,7 @@ impl Gpu {
             gpu: self,
             command,
             encoder,
+            half: false,
         })
     }
 }
@@ -586,9 +609,17 @@ pub struct Batch<'g> {
     gpu: &'g Gpu,
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    half: bool,
 }
 
 impl Batch<'_> {
+    /// Whether this batch's tiled products are multiplied in half
+    /// precision from here on: see `mm.metal`. Only on a device opened
+    /// with those kernels.
+    pub fn half(&mut self, on: bool) {
+        self.half = on && self.gpu.has_half();
+    }
+
     /// See [`Gpu::tiles`].
     pub fn tiles(&self, format: Format) -> bool {
         self.gpu.tiles(format)
@@ -649,7 +680,12 @@ impl Batch<'_> {
             None if shape.tiled => (1, 0, 0, 1, batch.div_ceil(TILE_PAIRS)),
             None => (1, 0, 0, 1, 1),
         };
-        let tiles = match gpu.matmat.get(&format) {
+        let built = if self.half {
+            &gpu.matmat_half
+        } else {
+            &gpu.matmat
+        };
+        let tiles = match built.get(&format) {
             Some(tiles) if shape.tiled => Some(tiles),
             None if shape.tiled => {
                 return Err(EngineError::NotImplemented(
@@ -1165,6 +1201,61 @@ mod tests {
             assert!(after.iter().all(|v| v.is_nan()), "wrote past its output");
         }
         worst
+    }
+
+    /// In half precision a tiled product keeps about three digits: against
+    /// the same product in single precision, for every format.
+    #[test]
+    fn half_precision_tiles_stay_close() {
+        let gpu = Gpu::open(true).expect("this Mac has a Metal device");
+        let (rows, batch) = (70, 37);
+        for kernel in MATVEC.iter().filter(|kernel| kernel.tiled) {
+            let format = kernel.format;
+            let cols = match format {
+                Format::F32 | Format::F16 | Format::Q8_0 => 2304,
+                _ => model_cols(format),
+            };
+            let mut weights = any_weights(format, rows, cols, 23);
+            if format == Format::Mxfp4 {
+                // Scales a half can hold: 2^-8 to 2^3.
+                for block in weights.chunks_exact_mut(format.block_bytes()) {
+                    block[0] = 120 + block[0] % 12;
+                }
+            }
+            let w = gpu.weights_from(&weights).unwrap();
+            let mut x = gpu.floats(batch * cols).unwrap();
+            x.set(&inputs(batch * cols, 99));
+            let shape = Shape {
+                batch,
+                x_step: cols,
+                y_step: rows,
+                tiled: true,
+                chosen: None,
+            };
+            let outputs: Vec<Vec<f32>> = [false, true]
+                .into_iter()
+                .map(|half| {
+                    let y = gpu.floats(batch * rows).unwrap();
+                    let mut run = gpu.batch().unwrap();
+                    run.half(half);
+                    run.products(format, (&w, 0), rows, cols, 1.0, (&x, 0), (&y, 0), &shape)
+                        .unwrap();
+                    run.run().unwrap();
+                    y.get().to_vec()
+                })
+                .collect();
+            let (single, half) = (&outputs[0], &outputs[1]);
+            let rms = (single.iter().map(|&v| f64::from(v * v)).sum::<f64>() / single.len() as f64)
+                .sqrt();
+            let apart = single
+                .iter()
+                .zip(half)
+                .map(|(a, b)| f64::from((a - b).abs()))
+                .fold(0.0, f64::max)
+                / rms;
+            println!("{}: in half precision, apart by {apart:.2e}", format.name());
+            assert!(apart > 0.0 && apart < 1e-2, "{}: {apart}", format.name());
+        }
     }
 
     /// Every format with a kernel for batches, at the model's widths and,

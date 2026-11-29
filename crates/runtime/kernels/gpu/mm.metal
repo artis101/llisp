@@ -12,7 +12,7 @@
 // 8 x 8 matrices and add the result to what they hold. So a weight is
 // decoded once for all of a tile's inputs, and an input fetched once for
 // all of its rows. The layout is that of ggml's kernel_mul_mm (ggml-metal,
-// mul_mm.metal, MIT), in single precision throughout.
+// mul_mm.metal, MIT), in single precision unless TILE_HALF says otherwise.
 //
 // The buffers and parameters are the matvec kernels'. It is dispatched as
 // ceil(rows / TILE_ROWS) by `jobs` threadgroups: a job is up to TILE_PAIRS
@@ -35,10 +35,21 @@
 #define TILE_PAIRS 32
 #define TILE_K 32
 
+// With TILE_HALF defined, the pieces are kept and multiplied as halves and
+// only the sums are floats, as ggml does it: faster, and a weight and an
+// input each keep eleven bits, so a sum is good to about three digits. An
+// input past a half's range, 65504, becomes infinite.
+#ifdef TILE_HALF
+typedef half tile_t;
+typedef simdgroup_half8x8 tile8x8;
+typedef packed_half4 tile4;
+typedef half4 tile_v4;
+#else
 typedef float tile_t;
 typedef simdgroup_float8x8 tile8x8;
 typedef packed_float4 tile4;
 typedef float4 tile_v4;
+#endif
 
 kernel void matmat(device const uchar *w [[buffer(0)]],
                    device const float *x [[buffer(1)]],

@@ -922,10 +922,13 @@ impl Model {
         for (b, embedding) in embeddings.chunks_exact(e).enumerate() {
             state.m.get_mut()[b * step..b * step + e].copy_from_slice(embedding);
         }
+        // Half precision where the device was opened with it (`LLISP_HALF`).
+        let mut batch = accel.gpu.batch()?;
+        batch.half(true);
         let mut encoder = Encoder {
             model: self,
             graph,
-            batch: accel.gpu.batch()?,
+            batch,
             m: &state.m,
             hist: &state.hist,
             scores: &state.scores,

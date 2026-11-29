@@ -180,6 +180,8 @@ Each of these is a type or a test, not a convention.
   positions go through the graph up to 256 at a time, about 50 a second
   on an M4 at short context and about 35 past 2,000 positions, where
   attention takes over; llama.cpp reaches about 90, in half precision.
+  With `LLISP_HALF` set the batches' products are multiplied in half
+  precision too, about a tenth faster and good to three digits each.
   Generation is one position at a time, about 20 a second, and falls off
   with context. Images are projected on the GPU, about a second for a
   1280x720 frame. The model's file is pinned in memory. There is no CUDA

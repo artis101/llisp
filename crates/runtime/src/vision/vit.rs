@@ -78,6 +78,8 @@ pub struct Projector {
 }
 
 /// Where the projector's weights are, and so where it runs.
+// One of these exists per projector, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Held {
     Host(Host),
     #[cfg(target_os = "macos")]
