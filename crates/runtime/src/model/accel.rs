@@ -16,7 +16,7 @@
 pub(crate) use imp::*;
 
 /// An IEEE half from a float, rounding to nearest, ties to even.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn f32_to_f16(x: f32) -> u16 {
     let bits = x.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -45,7 +45,7 @@ fn f32_to_f16(x: f32) -> u16 {
     sign | round(((e as u32) << 10) | (man >> 13), man & 0x1fff, 0x1000)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use std::sync::{Arc, Mutex};
 
@@ -269,7 +269,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod imp {
     use std::{convert::Infallible, sync::Arc};
 

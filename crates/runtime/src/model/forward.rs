@@ -59,7 +59,7 @@ impl Slot {
 pub struct State {
     /// The sequence's memory on the device, when the model's positions
     /// run there; then `slots` stay empty.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     dev: Option<DevState>,
     /// Positions from 0 that are never let go of: see [`State::pin`].
     pinned: usize,
@@ -93,12 +93,12 @@ impl State {
             head_k: Vec::new(),
             head_v: Vec::new(),
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let dev = match (&model.graph, &model.accel) {
             (Some(graph), Some(accel)) => graph.state(model, accel).ok(),
             _ => None,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let dev = None;
         State {
             dev,
@@ -117,7 +117,7 @@ impl State {
 
     /// A point this sequence can be taken back to.
     pub fn mark(&self) -> Mark {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(dev) = &self.dev {
             return Mark {
                 pos: self.pos,
@@ -136,7 +136,7 @@ impl State {
     pub fn rewind(&mut self, mark: &Mark) -> bool {
         // On the device every position's keys and values are kept, so
         // going back is the history and the count.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(dev) = &mut self.dev {
             if mark.pos > self.pos || mark.hist.len() != 1 {
                 return false;
@@ -193,7 +193,7 @@ impl State {
 
     /// Bytes held, for the memory report.
     pub fn bytes(&self) -> usize {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(dev) = &self.dev {
             return dev.bytes();
         }
@@ -786,7 +786,7 @@ impl Model {
     /// the same numbers.
     pub fn steps(&self, state: &mut State, inputs: &[Input]) -> Vec<f32> {
         assert!(!inputs.is_empty(), "no positions to evaluate");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
             let mut hidden = Vec::new();
             // As few batches as hold them, of even sizes: a short last
@@ -860,12 +860,12 @@ impl Model {
         scored: bool,
         mut trace: Option<Trace>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = scored;
         let hp = &self.hp;
         let trace = &mut trace;
         let mut cur = self.enter(&input, trace);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
             let out = self
                 .step_on_device(graph, accel, dev, state.pos, &cur, scored, trace)

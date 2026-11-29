@@ -184,8 +184,10 @@ Each of these is a type or a test, not a convention.
   too, good to three digits each. Generation is one position at a time,
   about 20 a second, 18 at 4,000 positions. Images are projected on the
   GPU, about a second for a 1280x720 frame. `LLISP_TIMING` prints where
-  each turn's time went. The model's file is pinned in memory. There is
-  no CUDA layer.
+  each turn's time went. The model's file is pinned in memory. On
+  Linux the same graph runs in CUDA kernels, correct and not yet tuned:
+  on a Jetson Orin NX about 3 positions a second one at a time and 9 in
+  batches. The image projector there still runs on the processor.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 91 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,

@@ -5,7 +5,9 @@
 //! calls, so that everything built on the device layer runs on either. A
 //! kernel run is a launch on the context's stream, in order, and a
 //! [`Batch`] waits for its launches when it is run. The kernels are in
-//! `kernels/cuda/`, compiled from source when the device opens.
+//! `kernels/cuda/`, compiled from source when the device opens; the PTX
+//! is kept in the user's cache directory (`$XDG_CACHE_HOME/llisp/ptx`, or
+//! `~/.cache/llisp/ptx`), so a later open loads it from there.
 //!
 //! Nothing is linked against: the CUDA driver and its runtime compiler are
 //! opened when a device is asked for, and a machine without them has no
@@ -114,10 +116,30 @@ const TILE_THREADS: usize = 256;
 const FLAT: usize = 64;
 
 /// Kernels that are not a matvec: source and name.
-const OTHER: &[(&str, &str)] = &[];
+const OTHER: &[(&str, &str)] = &[
+    (include_str!("../kernels/cuda/moe.cu"), "situ"),
+    (include_str!("../kernels/cuda/moe.cu"), "weighted_sum"),
+];
 
 /// The kernels of `graph.cu`, by name.
-const GRAPH: &[&str] = &[];
+const GRAPH: &[&str] = &[
+    "norm_rows",
+    "norm_wide",
+    "depth_mix",
+    "control",
+    "conv",
+    "conv_keep",
+    "store_kv",
+    "attend_scores",
+    "attend_weights",
+    "attend_values",
+    "attend_gate",
+    "softcap",
+    "topk",
+    "bucket",
+    "situ_at",
+    "weighted_sum_at",
+];
 
 /// Must match `MatvecParams` in `common.cuh`.
 #[repr(C)]
@@ -133,6 +155,22 @@ struct MatvecParams {
     x_step: u32,
     y_step: u32,
     row_bytes: u32,
+}
+
+/// Must match `SituParams` in `moe.cu`.
+#[repr(C)]
+struct SituParams {
+    experts: u32,
+    n_ff: u32,
+    beta: f32,
+    linear: f32,
+}
+
+/// Must match `MixParams` in `moe.cu`.
+#[repr(C)]
+struct MixParams {
+    experts: u32,
+    width: u32,
 }
 
 /// How a graph kernel is spread over the device.
@@ -519,18 +557,62 @@ fn include_path() -> String {
 }
 
 /// Compiles `source` after the common header and returns its kernels by
-/// name.
+/// name. The PTX is kept in the cache directory under a hash of what was
+/// compiled, and taken from there when it is already in it.
 fn compile(context: &Context, source: &str, names: &[&str]) -> Result<Vec<Kernel>> {
     let api = &context.api;
     let what = names.first().copied().unwrap_or("kernels");
-    let text = CString::new(format!("{COMMON}\n{source}"))
-        .map_err(|_| failed(what, "the source holds a NUL"))?;
-    let options = [CString::new(include_path()).expect("a path")];
+    let text = format!("{COMMON}\n{source}");
+    let options = [include_path()];
+    let cached = ptx_cache().map(|dir| {
+        let mut key = text.clone();
+        for option in &options {
+            key.push('\0');
+            key.push_str(option);
+        }
+        dir.join(format!("{:016x}.ptx", fnv1a(key.as_bytes())))
+    });
+    let module = cached
+        .as_ref()
+        .and_then(|path| std::fs::read(path).ok())
+        .filter(|ptx| ptx.last() == Some(&0))
+        .and_then(|ptx| load(api, &ptx, what).ok());
+    let module = match module {
+        Some(module) => module,
+        None => {
+            let ptx = nvrtc(api, &text, &options, what)?;
+            let module = load(api, &ptx, what)?;
+            if let Some(path) = &cached {
+                keep(path, &ptx);
+            }
+            module
+        }
+    };
+    names
+        .iter()
+        .map(|name| {
+            let symbol = CString::new(*name).expect("a kernel name");
+            let mut function = std::ptr::null_mut();
+            // SAFETY: a loaded module and a NUL-terminated name.
+            let code = unsafe { (api.module_function)(&mut function, module, symbol.as_ptr()) };
+            check(code, name).map_err(|_| failed(name, "the source has no such kernel"))?;
+            Ok(Kernel(function))
+        })
+        .collect()
+}
+
+/// The PTX of `text`, NUL-terminated, from the runtime compiler.
+fn nvrtc(api: &Api, text: &str, options: &[String], what: &str) -> Result<Vec<u8>> {
+    let text = CString::new(text).map_err(|_| failed(what, "the source holds a NUL"))?;
+    let options: Vec<CString> = options
+        .iter()
+        .map(|option| CString::new(option.as_str()).expect("an option"))
+        .collect();
     let pointers: Vec<*const c_char> = options.iter().map(|option| option.as_ptr()).collect();
     let mut program = std::ptr::null_mut();
     // SAFETY: NUL-terminated strings that outlive the calls; `program` is
     // destroyed below whatever happens.
-    let ptx = unsafe {
+    unsafe {
         check(
             (api.program_create)(
                 &mut program,
@@ -560,25 +642,52 @@ fn compile(context: &Context, source: &str, names: &[&str]) -> Result<Vec<Kernel
             Ok(ptx)
         };
         (api.program_destroy)(&mut program);
-        result?
-    };
+        result
+    }
+}
+
+/// Loads NUL-terminated PTX as a module, which is never unloaded.
+fn load(api: &Api, ptx: &[u8], what: &str) -> Result<Handle> {
+    debug_assert_eq!(ptx.last(), Some(&0));
     let mut module = std::ptr::null_mut();
-    // SAFETY: NUL-terminated PTX; the module is never unloaded.
+    // SAFETY: NUL-terminated PTX that outlives the call.
     check(
         unsafe { (api.module_load)(&mut module, ptx.as_ptr().cast()) },
         what,
     )?;
-    names
-        .iter()
-        .map(|name| {
-            let symbol = CString::new(*name).expect("a kernel name");
-            let mut function = std::ptr::null_mut();
-            // SAFETY: a loaded module and a NUL-terminated name.
-            let code = unsafe { (api.module_function)(&mut function, module, symbol.as_ptr()) };
-            check(code, name).map_err(|_| failed(name, "the source has no such kernel"))?;
-            Ok(Kernel(function))
-        })
-        .collect()
+    Ok(module)
+}
+
+/// Where compiled kernels are kept between runs: `llisp/ptx` in the
+/// user's cache directory. None when there is no such directory to use.
+fn ptx_cache() -> Option<std::path::PathBuf> {
+    let base = match std::env::var_os("XDG_CACHE_HOME").filter(|dir| !dir.is_empty()) {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
+    Some(base.join("llisp").join("ptx"))
+}
+
+/// Writes PTX to the cache, whole or not at all: to a file of its own
+/// first, then renamed into place. A cache that cannot be written is only
+/// slower.
+fn keep(path: &std::path::Path, ptx: &[u8]) {
+    let Some(dir) = path.parent() else { return };
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    let written = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&partial, ptx))
+        .and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+}
+
+/// The 64-bit FNV-1a hash: a name for a piece of source that is the same
+/// from one build to the next.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 impl Gpu {
@@ -629,9 +738,9 @@ impl Gpu {
         for &(source, function) in OTHER {
             other.insert(function, compile(&context, source, &[function])?[0]);
         }
-        if !GRAPH.is_empty() {
-            let graph = include_str!("../kernels/cuda/common.cuh");
-            let _ = graph;
+        let graph = include_str!("../kernels/cuda/graph.cu");
+        for (&function, kernel) in GRAPH.iter().zip(compile(&context, graph, GRAPH)?) {
+            other.insert(function, kernel);
         }
         let floats = |value: f32| -> Result<Floats> {
             let mut floats = Floats {
@@ -979,30 +1088,73 @@ impl Batch<'_> {
     /// `2 * n_ff` each, and `output` receives `experts` runs of `n_ff`.
     pub fn situ(
         &mut self,
-        _input: &Floats,
-        _output: &Floats,
-        _experts: usize,
-        _n_ff: usize,
-        _beta: f32,
-        _linear: f32,
+        input: &Floats,
+        output: &Floats,
+        experts: usize,
+        n_ff: usize,
+        beta: f32,
+        linear: f32,
     ) -> Result<()> {
-        Err(EngineError::NotImplemented(
-            "the expert activation on a CUDA device",
-        ))
+        if input.len < experts * 2 * n_ff || output.len < experts * n_ff {
+            return Err(failed("situ", "a buffer is too short"));
+        }
+        let mut params = SituParams {
+            experts: experts as u32,
+            n_ff: n_ff as u32,
+            beta,
+            linear,
+        };
+        let (mut input_at, mut output_at) = (input.at(), output.at());
+        let mut arguments: [*mut c_void; 3] = [
+            (&raw mut input_at).cast(),
+            (&raw mut output_at).cast(),
+            (&raw mut params).cast(),
+        ];
+        self.flat("situ", &mut arguments, experts * n_ff);
+        Ok(())
     }
 
     /// `output[i] = sum over experts of input[expert][i] * weights[expert]`.
     pub fn weighted_sum(
         &mut self,
-        _input: &Floats,
-        _weights: &Floats,
-        _output: &Floats,
-        _experts: usize,
-        _width: usize,
+        input: &Floats,
+        weights: &Floats,
+        output: &Floats,
+        experts: usize,
+        width: usize,
     ) -> Result<()> {
-        Err(EngineError::NotImplemented(
-            "the experts' weighted sum on a CUDA device",
-        ))
+        if input.len < experts * width || weights.len < experts || output.len < width {
+            return Err(failed("weighted_sum", "a buffer is too short"));
+        }
+        let mut params = MixParams {
+            experts: experts as u32,
+            width: width as u32,
+        };
+        let (mut input_at, mut weights_at, mut output_at) = (input.at(), weights.at(), output.at());
+        let mut arguments: [*mut c_void; 4] = [
+            (&raw mut input_at).cast(),
+            (&raw mut weights_at).cast(),
+            (&raw mut output_at).cast(),
+            (&raw mut params).cast(),
+        ];
+        self.flat("weighted_sum", &mut arguments, width);
+        Ok(())
+    }
+
+    /// Runs one of the kernels that work a value a thread, for `threads`
+    /// values, in blocks of [`FLAT`].
+    fn flat(&mut self, kernel: &'static str, arguments: &mut [*mut c_void], threads: usize) {
+        if threads == 0 {
+            return;
+        }
+        let function = self.gpu.other[kernel];
+        self.launch(
+            function,
+            (threads.div_ceil(FLAT), 1, 1),
+            FLAT,
+            arguments,
+            kernel,
+        );
     }
 
     /// Waits for everything launched, and says whether it all ran.

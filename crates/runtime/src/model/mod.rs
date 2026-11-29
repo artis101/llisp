@@ -24,9 +24,9 @@
 
 mod accel;
 mod forward;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod graph;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod graph {
     //! No device graph on this platform: these cannot exist.
     use std::convert::Infallible;
@@ -229,7 +229,7 @@ pub struct Model {
     pub(crate) output_res_query: Vec<f32>,
     pub(crate) accel: Option<Accel>,
     /// The whole position on the device, when every large tensor is there.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub(crate) graph: Option<graph::Graph>,
 }
 
@@ -320,6 +320,10 @@ impl Loader<'_> {
             let dev = accel
                 .matrix_in_file(self.owner, info.start as usize, keep * row_bytes, format)
                 .map_err(|error| ModelError::Invalid(error.to_string()))?;
+            // The device has its own copy, so the file's pages need not
+            // stay with the process.
+            #[cfg(target_os = "linux")]
+            self.owner.release(info.start as usize, keep * row_bytes);
             return Ok(Dense {
                 rows: keep,
                 cols,
@@ -341,6 +345,8 @@ impl Loader<'_> {
             let dev = accel
                 .matrix_from(&w)
                 .map_err(|error| ModelError::Invalid(error.to_string()))?;
+            #[cfg(target_os = "linux")]
+            self.owner.release(info.start as usize, keep * row_bytes);
             return Ok(Dense {
                 rows: keep,
                 cols,
@@ -386,6 +392,10 @@ impl Loader<'_> {
             ),
             None => None,
         };
+        #[cfg(target_os = "linux")]
+        if dev.is_some() {
+            self.owner.release(info.start as usize, info.bytes as usize);
+        }
         Ok(Experts {
             format,
             rows,
@@ -578,7 +588,7 @@ impl Model {
             accel: None,
             graph: None,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let graph = match &accel {
             Some(accel) if std::env::var_os("LLISP_HYBRID").is_none() => {
                 graph::Graph::new(&model, accel)
@@ -586,7 +596,7 @@ impl Model {
             }
             _ => None,
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let graph = None;
         Ok(Model {
             accel,

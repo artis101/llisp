@@ -19,6 +19,10 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    #[cfg(target_os = "linux")]
+    fn sysconf(name: c_int) -> std::ffi::c_long;
 }
 
 /// The bytes of a file, mapped read-only for as long as this lives.
@@ -57,6 +61,34 @@ impl Mmap {
         }
         let at = NonNull::new(at.cast::<u8>()).ok_or_else(|| io::Error::other("mmap gave null"))?;
         Ok(Mmap { at, len })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Mmap {
+    /// Lets go of the pages that lie wholly inside `start..start + len`,
+    /// for bytes that have been copied elsewhere: a later read pages them
+    /// in from the file again.
+    pub fn release(&self, start: usize, len: usize) {
+        const MADV_DONTNEED: c_int = 4;
+        const SC_PAGESIZE: c_int = 30;
+        // SAFETY: a query with no memory involved.
+        let page = usize::try_from(unsafe { sysconf(SC_PAGESIZE) })
+            .unwrap_or(4096)
+            .max(1);
+        let end = (start + len).min(self.len) / page * page;
+        let first = start.next_multiple_of(page);
+        if first < end {
+            // SAFETY: whole pages inside this read-only file mapping; what
+            // is dropped is read from the file again when it is touched.
+            unsafe {
+                madvise(
+                    self.at.as_ptr().add(first).cast(),
+                    end - first,
+                    MADV_DONTNEED,
+                );
+            }
+        }
     }
 }
 

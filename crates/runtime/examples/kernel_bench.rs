@@ -19,17 +19,17 @@
 //! bytes, the way the engine keeps it now. Format names limit these too;
 //! name `head` for the output head alone.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn main() {
     bench::main();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() {
-    eprintln!("kernel_bench needs Metal");
+    eprintln!("kernel_bench needs Metal or CUDA");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bench {
     use std::{alloc::Layout, ptr::NonNull, sync::Arc, time::Instant};
 

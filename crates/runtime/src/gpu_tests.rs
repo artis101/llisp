@@ -433,7 +433,7 @@ fn f16_matches_the_decoder() {
     check(Format::F16, rows, cols, &weights);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn the_feed_forward_steps_match_plain_arithmetic() {
     let Some(gpu) = device() else {
