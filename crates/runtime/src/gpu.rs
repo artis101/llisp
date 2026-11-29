@@ -34,6 +34,10 @@ use crate::quant::Format;
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {}
 
+unsafe extern "C" {
+    fn mlock(addr: *const c_void, len: usize) -> i32;
+}
+
 /// Threads in one SIMD group, which every matvec kernel is written for.
 const LANES: usize = 32;
 
@@ -79,6 +83,7 @@ impl Matvec {
 const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Q8_0, include_str!("../kernels/gpu/q8_0.metal"), "matvec_q8_0"),
     Matvec::new(Format::F16, include_str!("../kernels/gpu/f16.metal"), "matvec_f16").align(2),
+    Matvec::new(Format::F32, include_str!("../kernels/gpu/f32.metal"), "matvec_f32").align(4),
     // MATVEC-KERNELS: one line per format, added with its shader.
     Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2),
     Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4),
@@ -87,6 +92,10 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2),
     Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2),
     Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2),
+    Matvec::new(Format::Q4K, include_str!("../kernels/gpu/q4_k.metal"), "matvec_q4_k").align(4),
+    Matvec::new(Format::Q5K, include_str!("../kernels/gpu/q5_k.metal"), "matvec_q5_k").align(4),
+    Matvec::new(Format::Q6K, include_str!("../kernels/gpu/q6_k.metal"), "matvec_q6_k").align(2),
+    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/gpu/iq3_xxs.metal"), "matvec_iq3_xxs").prelude(include_str!("../kernels/gpu/iq3_xxs_grid.metal")).align(2),
 ];
 
 /// The E2M1 decode MXFP4 and NVFP4 share.
@@ -104,6 +113,95 @@ struct MatvecParams {
     rows: u32,
     cols: u32,
     scale: f32,
+    x_stride: u32,
+    expert_bytes: u32,
+    first_id: u32,
+}
+
+/// The kernels of `graph.metal`, by name.
+const GRAPH: &[&str] = &[
+    "norm_rows",
+    "norm_wide",
+    "depth_mix",
+    "control",
+    "conv",
+    "store_kv",
+    "attend_scores",
+    "attend_weights",
+    "attend_values",
+    "topk",
+    "situ_at",
+    "weighted_sum_at",
+];
+
+/// How a graph kernel is spread over the device.
+#[derive(Debug, Clone, Copy)]
+pub enum Grid {
+    /// At least this many threads, each on its own.
+    Threads(usize),
+    /// This many threadgroups of one 32-lane SIMD group.
+    Groups(usize),
+    /// At least this many threads in a plane, each on its own.
+    Plane { width: usize, height: usize },
+    /// This many threadgroups of several SIMD groups each, for a kernel
+    /// that shares one long vector among all the threads of a group.
+    Wide { groups: usize, threads: usize },
+}
+
+/// Memory a kernel can be given.
+pub trait Bound {
+    #[doc(hidden)]
+    fn raw(&self) -> &ProtocolObject<dyn MTLBuffer>;
+    /// Bytes before the first usable one.
+    #[doc(hidden)]
+    fn skip(&self) -> usize;
+    /// Usable bytes.
+    #[doc(hidden)]
+    fn bytes(&self) -> usize;
+}
+
+impl Bound for Floats {
+    fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.raw
+    }
+
+    fn skip(&self) -> usize {
+        0
+    }
+
+    fn bytes(&self) -> usize {
+        self.len * size_of::<f32>()
+    }
+}
+
+impl Bound for Weights {
+    fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.raw
+    }
+
+    fn skip(&self) -> usize {
+        self.skip
+    }
+
+    fn bytes(&self) -> usize {
+        self.len
+    }
+}
+
+/// Several products of one shape in one dispatch: see `common.metal`.
+pub struct Slots<'a> {
+    pub count: usize,
+    /// Floats from one slot's input to the next: 0 when they share it.
+    pub x_stride: usize,
+    /// Bytes of one expert's matrix.
+    pub expert_bytes: usize,
+    /// How many experts the weights hold.
+    pub experts: usize,
+    /// Where the slots' expert numbers are, as uints: a buffer and an
+    /// offset in floats.
+    pub ids: (&'a Floats, usize),
+    /// One factor per expert.
+    pub scales: (&'a Floats, usize),
 }
 
 /// Must match `SituParams` in `moe.metal`.
@@ -207,6 +305,9 @@ pub struct Gpu {
     /// Each format's pipeline and the alignment its weights need.
     matvec: HashMap<Format, (Pipeline, usize)>,
     other: HashMap<&'static str, Pipeline>,
+    /// What a plain matrix is given for `ids` and `scales`.
+    zero: Floats,
+    one: Floats,
 }
 
 fn compile(
@@ -254,13 +355,37 @@ impl Gpu {
             for &(source, function) in OTHER {
                 other.insert(function, compile(&device, source, function)?);
             }
+            let graph = include_str!("../kernels/gpu/graph.metal");
+            for &function in GRAPH {
+                other.insert(function, compile(&device, graph, function)?);
+            }
+            let floats = |value: f32| -> Result<Floats> {
+                let raw = device
+                    .newBufferWithLength_options(4, MTLResourceOptions::StorageModeShared)
+                    .ok_or_else(|| failed("alloc", "4 bytes refused"))?;
+                let mut floats = Floats { raw, len: 1 };
+                floats.set(&[value]);
+                Ok(floats)
+            };
+            let (zero, one) = (floats(0.0)?, floats(1.0)?);
             Ok(Gpu {
                 device,
                 queue,
                 matvec,
                 other,
+                zero,
+                one,
             })
         })
+    }
+
+    /// What a plain product is given for its expert numbers and scales.
+    pub fn zero(&self) -> &Floats {
+        &self.zero
+    }
+
+    pub fn one(&self) -> &Floats {
+        &self.one
     }
 
     pub fn name(&self) -> String {
@@ -341,6 +466,12 @@ impl Gpu {
                 )
         }
         .ok_or_else(|| failed("view", format!("{} bytes refused", to - from)))?;
+        // Pages the system may drop are slow for the device to read: keep
+        // them. A refusal only costs speed.
+        // SAFETY: a range inside the caller's live mapping.
+        unsafe {
+            mlock(base.add(from).cast(), to - from);
+        }
         Ok(Weights {
             raw,
             skip: start - from,
@@ -389,7 +520,35 @@ impl Batch<'_> {
         x: (&Floats, usize),
         y: (&Floats, usize),
     ) -> Result<()> {
+        let gpu = self.gpu;
+        let plain = Slots {
+            count: 1,
+            x_stride: 0,
+            expert_bytes: 0,
+            experts: 1,
+            ids: (&gpu.zero, 0),
+            scales: (&gpu.one, 0),
+        };
+        self.products(format, (weights, at), rows, cols, scale, x, y, &plain)
+    }
+
+    /// The same product for each of `slots.count` experts, in one
+    /// dispatch: slot `s` multiplies by the expert `ids[s]` names, and
+    /// its `rows` outputs follow the previous slot's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn products(
+        &mut self,
+        format: Format,
+        weights: (&dyn Bound, usize),
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        x: (&Floats, usize),
+        y: (&Floats, usize),
+        slots: &Slots,
+    ) -> Result<()> {
         let what = format.name();
+        let (matrix, at) = weights;
         let Some((pipeline, align)) = self.gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a Metal kernel for this weight format",
@@ -398,23 +557,36 @@ impl Batch<'_> {
         if !cols.is_multiple_of(format.block_values()) {
             return Err(failed(what, format!("{cols} columns is not whole blocks")));
         }
+        let count = slots.count;
+        // With experts, every one of them must lie inside the weights;
+        // which one a slot reads is only known on the device.
         let need = rows * format.row_bytes(cols);
-        if at + need > weights.len || x.1 + cols > x.0.len || y.1 + rows > y.0.len {
+        let experts = slots.experts.max(1);
+        let last_x = x.1 + (count - 1) * slots.x_stride + cols;
+        if at + need.max(experts * slots.expert_bytes) > matrix.bytes()
+            || last_x > x.0.len
+            || y.1 + count * rows > y.0.len
+            || slots.ids.1 + count > slots.ids.0.len
+            || slots.scales.1 + experts > slots.scales.0.len
+        {
             return Err(failed(what, "a buffer is too short for this product"));
         }
-        if !(weights.skip + at).is_multiple_of(*align) {
+        if !(matrix.skip() + at).is_multiple_of(*align) {
             return Err(failed(
                 what,
                 format!("weights must start on a multiple of {align} bytes"),
             ));
         }
-        if rows == 0 {
+        if rows == 0 || count == 0 {
             return Ok(());
         }
         let params = MatvecParams {
             rows: rows as u32,
             cols: cols as u32,
             scale,
+            x_stride: slots.x_stride as u32,
+            expert_bytes: slots.expert_bytes as u32,
+            first_id: slots.ids.1 as u32,
         };
         self.encoder.setComputePipelineState(pipeline);
         // SAFETY: the buffers are alive until the batch has run (the
@@ -422,7 +594,7 @@ impl Batch<'_> {
         // the indices match the kernels; `setBytes` copies `params` now.
         unsafe {
             self.encoder
-                .setBuffer_offset_atIndex(Some(&weights.raw), weights.skip + at, 0);
+                .setBuffer_offset_atIndex(Some(matrix.raw()), matrix.skip() + at, 0);
             self.encoder
                 .setBuffer_offset_atIndex(Some(&x.0.raw), x.1 * size_of::<f32>(), 1);
             self.encoder
@@ -432,10 +604,17 @@ impl Batch<'_> {
                 size_of::<MatvecParams>(),
                 3,
             );
+            self.encoder
+                .setBuffer_offset_atIndex(Some(&slots.ids.0.raw), 0, 4);
+            self.encoder.setBuffer_offset_atIndex(
+                Some(&slots.scales.0.raw),
+                slots.scales.1 * size_of::<f32>(),
+                5,
+            );
         }
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {
-                width: rows,
+                width: rows * count,
                 height: 1,
                 depth: 1,
             },
@@ -446,6 +625,70 @@ impl Batch<'_> {
             },
         );
         Ok(())
+    }
+
+    /// Runs one kernel of `graph.metal`. `m` and `c` are its working
+    /// memory and constants, `extra` its buffers 2 and 3, and `params`
+    /// its parameter struct as 32-bit words. The kernels trust their
+    /// parameters: the caller answers for every offset in them.
+    pub fn graph(
+        &mut self,
+        kernel: &'static str,
+        m: &Floats,
+        c: &Floats,
+        extra: [Option<&Floats>; 2],
+        params: &[u32],
+        grid: Grid,
+    ) {
+        let pipeline = &self.gpu.other[kernel];
+        self.encoder.setComputePipelineState(pipeline);
+        // SAFETY: as in `products`; offsets are the caller's to get right.
+        unsafe {
+            self.encoder.setBuffer_offset_atIndex(Some(&m.raw), 0, 0);
+            self.encoder.setBuffer_offset_atIndex(Some(&c.raw), 0, 1);
+            for (index, buffer) in extra.iter().enumerate() {
+                if let Some(buffer) = buffer {
+                    self.encoder
+                        .setBuffer_offset_atIndex(Some(&buffer.raw), 0, 2 + index);
+                }
+            }
+            self.encoder.setBytes_length_atIndex(
+                NonNull::from(params).cast::<c_void>(),
+                std::mem::size_of_val(params),
+                4,
+            );
+        }
+        let size = |width| MTLSize {
+            width,
+            height: 1,
+            depth: 1,
+        };
+        match grid {
+            Grid::Groups(groups) => self
+                .encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(LANES)),
+            Grid::Wide { groups, threads } => self
+                .encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(size(groups), size(threads)),
+            Grid::Plane { width, height } => {
+                let lanes = pipeline.threadExecutionWidth();
+                self.encoder.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width: width.div_ceil(lanes) * lanes,
+                        height,
+                        depth: 1,
+                    },
+                    size(lanes),
+                );
+            }
+            Grid::Threads(threads) => {
+                let width = pipeline.threadExecutionWidth();
+                self.encoder.dispatchThreads_threadsPerThreadgroup(
+                    size(threads.div_ceil(width) * width),
+                    size(width),
+                );
+            }
+        }
     }
 
     fn flat(
@@ -714,6 +957,13 @@ mod tests {
                 Format::Nvfp4 => {}
                 // 2^-28 to 2^27.
                 Format::Mxfp4 => block[0] = 100 + block[0] % 56,
+                // `d` and `dmin`.
+                Format::Q4K | Format::Q5K => {
+                    block[1] = 0x20 | (block[1] & 0x8f);
+                    block[3] = 0x20 | (block[3] & 0x8f);
+                }
+                // `d` is last.
+                Format::Q6K => block[209] = 0x20 | (block[209] & 0x8f),
                 _ => block[1] = 0x20 | (block[1] & 0x8f),
             }
         }
@@ -793,6 +1043,165 @@ mod tests {
         generated(Format::Iq2S);
     }
 
+    /// The formats of the attention projections and the output head.
+    pub(crate) const MATRIX_FORMATS: [Format; 4] =
+        [Format::Q4K, Format::Q5K, Format::Q6K, Format::Iq3Xxs];
+
+    /// The attention projections' and the output head's tensor names, as
+    /// the name ends.
+    const MATRIX_NAMES: [&str; 7] = [
+        ".attn_q.weight",
+        ".attn_k.weight",
+        ".attn_v.weight",
+        ".attn_output.weight",
+        ".attn_gate.weight",
+        ".attn_rel.weight",
+        "output.weight",
+    ];
+
+    /// Generated blocks at the attention projections' shapes (rows, cols):
+    /// q and gate, k and v, output, rel, and a few odd rows.
+    fn generated_matrices(format: Format) {
+        let mut worst = 0.0f64;
+        for (rows, cols, seed) in [
+            (3072, 2304, 3),
+            (1024, 2304, 5),
+            (2304, 3072, 7),
+            (384, 2304, 9),
+            (37, 3072, 13),
+        ] {
+            worst = worst.max(check(format, rows, cols, &blocks(format, rows, cols, seed)));
+        }
+        println!(
+            "{}: generated blocks, largest relative error {worst:.2e}",
+            format.name()
+        );
+    }
+
+    #[test]
+    fn q4_k_matches_the_decoder() {
+        generated_matrices(Format::Q4K);
+    }
+
+    #[test]
+    fn q5_k_matches_the_decoder() {
+        generated_matrices(Format::Q5K);
+    }
+
+    #[test]
+    fn q6_k_matches_the_decoder() {
+        generated_matrices(Format::Q6K);
+    }
+
+    #[test]
+    fn iq3_xxs_matches_the_decoder() {
+        generated_matrices(Format::Iq3Xxs);
+    }
+
+    #[test]
+    fn every_matrix_format_has_a_kernel() {
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        for format in MATRIX_FORMATS {
+            assert!(gpu.has(format), "{}", format.name());
+        }
+    }
+
+    /// Rows `start..start + count` of a real tensor `[cols, rows]` times a
+    /// fixed input, on the device, against the decoder. The largest
+    /// relative error seen.
+    fn real_rows(
+        gpu: &Gpu,
+        file: &crate::gguf::Gguf,
+        tensor: &crate::gguf::TensorInfo,
+        format: Format,
+        start: usize,
+        count: usize,
+    ) -> f64 {
+        let cols = tensor.dims[0] as usize;
+        let row_bytes = format.row_bytes(cols);
+        let mut weights = vec![0u8; count * row_bytes];
+        file.read_at(tensor, (start * row_bytes) as u64, &mut weights)
+            .unwrap();
+        let w = gpu.weights_from(&weights).unwrap();
+        // Full 24-bit fractions, so that no sum is exact by accident.
+        let input: Vec<f32> = noise(3 * cols, 77)
+            .chunks_exact(3)
+            .map(|b| (u32::from_le_bytes([b[0], b[1], b[2], 0]) as f32 - 8388607.5) / 8388608.0)
+            .collect();
+        let mut x = gpu.floats(cols).unwrap();
+        x.set(&input);
+        let y = gpu.floats(count).unwrap();
+        let mut batch = gpu.batch().unwrap();
+        batch
+            .matvec(format, &w, 0, count, cols, 1.0, (&x, 0), (&y, 0))
+            .unwrap();
+        batch.run().unwrap();
+        compare(format, &weights, cols, &input, 1.0, y.get())
+    }
+
+    /// Each attention format on real weights from the model at
+    /// LLISP_MODEL: a few hundred rows of the first and last tensor in
+    /// that format among the attention projections and the output head,
+    /// and for the output head also the last of the rows the vocabulary
+    /// uses.
+    #[test]
+    fn real_matrix_weights_match_the_decoder() {
+        let Some(path) = std::env::var_os("LLISP_MODEL") else {
+            println!("skipped: set LLISP_MODEL to a model file to run");
+            return;
+        };
+        let file = crate::gguf::Gguf::open(&path).unwrap();
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        // The output head's rows past the vocabulary are padding.
+        const VOCAB: usize = 200_058;
+        for format in MATRIX_FORMATS {
+            let tensors: Vec<_> = file
+                .tensors
+                .iter()
+                .filter(|t| {
+                    Format::from_ggml(t.kind.number) == Some(format)
+                        && t.dims.len() == 2
+                        && MATRIX_NAMES.iter().any(|name| t.name.ends_with(name))
+                })
+                .collect();
+            assert!(
+                !tensors.is_empty(),
+                "no attention tensor is {}",
+                format.name()
+            );
+            // The first and the last, and one of 3072 columns if any is.
+            let mut chosen = vec![tensors[0], tensors[tensors.len() - 1]];
+            chosen.extend(tensors.iter().find(|t| t.dims[0] == 3072));
+            chosen.sort_by_key(|t| t.name.clone());
+            chosen.dedup_by_key(|t| t.name.clone());
+            if let Some(head) = tensors.iter().find(|t| t.name == "output.weight") {
+                chosen.retain(|t| t.name != "output.weight");
+                chosen.push(head);
+            }
+            for tensor in chosen {
+                let rows = tensor.dims[1] as usize;
+                let mut parts = vec![(0, rows.min(300))];
+                if tensor.name == "output.weight" {
+                    let end = rows.min(VOCAB);
+                    parts.push((end / 2, 256));
+                    parts.push((end - 300, 300));
+                } else if rows > 300 {
+                    parts.push((rows - 100, 100));
+                }
+                let mut worst = 0.0f64;
+                for &(start, count) in &parts {
+                    worst = worst.max(real_rows(&gpu, &file, tensor, format, start, count));
+                }
+                println!(
+                    "{}: {} {:?}, rows {parts:?}, largest relative error {worst:.2e}",
+                    format.name(),
+                    tensor.name,
+                    tensor.dims
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_expert_format_has_a_kernel() {
         let gpu = Gpu::new().expect("this Mac has a Metal device");
@@ -855,6 +1264,15 @@ mod tests {
         ] {
             assert_eq!(metal_table(source), want);
         }
+        // A table of single words: `constant uint name[] = { ... };`.
+        let source = include_str!("../kernels/gpu/iq3_xxs_grid.metal");
+        let body = &source[source.find("= {").unwrap() + 3..source.rfind("};").unwrap()];
+        let words: Vec<u32> = body
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|v| !v.is_empty())
+            .map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap())
+            .collect();
+        assert_eq!(words, tables::IQ3XXS_GRID);
     }
 
     /// Each expert format on real weights from the model at LLISP_MODEL:

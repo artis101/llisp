@@ -16,9 +16,11 @@ kernel void matvec_mxfp4(device const uchar *w [[buffer(0)]],
                          device const float *x [[buffer(1)]],
                          device float *y [[buffer(2)]],
                          constant MatvecParams &p [[buffer(3)]],
+                         device const uint *ids [[buffer(4)]],
+                         device const float *scales [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = group.x;
+    MATVEC_SLOT
     const uint blocks = p.cols / 32;
     const uint row_bytes = blocks * 17;
     const uint k = lane % 4;
@@ -34,5 +36,5 @@ kernel void matvec_mxfp4(device const uchar *w [[buffer(0)]],
         const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
         sum += e8m0_half(block[0]) * (part * E2M1_UNSCALE);
     }
-    write_row(y, p, row, sum, lane);
+    write_row(y, row_scale, row, sum, lane);
 }

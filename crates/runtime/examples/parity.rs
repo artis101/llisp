@@ -67,6 +67,13 @@ fn main() {
                 .extend_from_slice(values);
         };
         hidden.push(model.step(&mut state, Input::Token(id), Some(&mut trace)));
+        if hidden.len().is_multiple_of(100) {
+            println!(
+                "  {} positions at {:.1} s",
+                hidden.len(),
+                started.elapsed().as_secs_f32()
+            );
+        }
     }
     println!(
         "{} positions in {:.1} s",

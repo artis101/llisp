@@ -16,9 +16,11 @@ kernel void matvec_iq1_s(device const uchar *w [[buffer(0)]],
                          device const float *x [[buffer(1)]],
                          device float *y [[buffer(2)]],
                          constant MatvecParams &p [[buffer(3)]],
+                         device const uint *ids [[buffer(4)]],
+                         device const float *scales [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = group.x;
+    MATVEC_SLOT
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 50;
     const uint shift = 3 * (lane % 4);
@@ -38,5 +40,5 @@ kernel void matvec_iq1_s(device const uchar *w [[buffer(0)]],
                          + delta * sumx;
         sum += half_even(block) * float(2 * ((h >> 12) & 7u) + 1) * part;
     }
-    write_row(y, p, row, sum, lane);
+    write_row(y, row_scale, row, sum, lane);
 }

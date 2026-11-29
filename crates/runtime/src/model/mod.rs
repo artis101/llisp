@@ -24,6 +24,16 @@
 
 mod accel;
 mod forward;
+#[cfg(target_os = "macos")]
+mod graph;
+#[cfg(not(target_os = "macos"))]
+mod graph {
+    //! No device graph on this platform: these cannot exist.
+    use std::convert::Infallible;
+
+    pub(crate) struct Graph(pub Infallible);
+    pub(crate) struct DevState(pub Infallible);
+}
 mod mmap;
 
 use std::{fmt, fs::File, path::Path, sync::Arc};
@@ -218,6 +228,8 @@ pub struct Model {
     pub(crate) output_norm: Vec<f32>,
     pub(crate) output_res_query: Vec<f32>,
     pub(crate) accel: Option<Accel>,
+    /// The whole position on the device, when every large tensor is there.
+    pub(crate) graph: Option<graph::Graph>,
 }
 
 impl fmt::Debug for Model {
@@ -302,9 +314,10 @@ impl Loader<'_> {
         let bytes = self.bytes(info)?;
         let row_bytes = format.row_bytes(cols);
         let device = self.accel.filter(|_| keep * cols >= DEVICE_FROM);
-        if let (Some(accel), Format::Q8_0) = (device, format) {
+        // A format the device has a kernel for is used where it lies.
+        if let Some(accel) = device.filter(|accel| accel.has(format)) {
             let dev = accel
-                .matrix_in_file(self.owner, info.start as usize, keep * row_bytes)
+                .matrix_in_file(self.owner, info.start as usize, keep * row_bytes, format)
                 .map_err(|error| ModelError::Invalid(error.to_string()))?;
             return Ok(Dense {
                 rows: keep,
@@ -562,8 +575,23 @@ impl Model {
             hp,
             map: Arc::clone(&map),
             accel: None,
+            graph: None,
         };
-        Ok(Model { accel, ..model })
+        #[cfg(target_os = "macos")]
+        let graph = match &accel {
+            Some(accel) if std::env::var_os("LLISP_HYBRID").is_none() => {
+                graph::Graph::new(&model, accel)
+                    .map_err(|error| ModelError::Invalid(error.to_string()))?
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let graph = None;
+        Ok(Model {
+            accel,
+            graph,
+            ..model
+        })
     }
 
     /// Bytes the weights take: the mapped file, and what was expanded.

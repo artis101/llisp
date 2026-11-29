@@ -11,6 +11,13 @@
 //! batch of ten times eight (its median over ten), and the weight bytes
 //! read per second at each, and the median time of a batch of eight
 //! one-row products, which is about what any batch costs.
+//!
+//! Then the attention formats (Q4_K, Q5_K, Q6_K, IQ3_XXS) at the attention
+//! projections' shapes, one product to a batch and ten to a batch, and the
+//! whole output head (200,058 rows of 2304) as one product to a batch: in
+//! Q4_K as the file stores it, and as halves, decoded from those same
+//! bytes, the way the engine keeps it now. Format names limit these too;
+//! name `head` for the output head alone.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -24,12 +31,12 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod bench {
-    use std::time::Instant;
+    use std::{alloc::Layout, ptr::NonNull, sync::Arc, time::Instant};
 
     use llisp_runtime::{
         gguf::Gguf,
         gpu::{Floats, Gpu, Weights},
-        quant::Format,
+        quant::{self, Format},
     };
 
     const FORMATS: [Format; 7] = [
@@ -65,6 +72,11 @@ mod bench {
             match format {
                 Format::Nvfp4 => {}
                 Format::Mxfp4 => block[0] = 100 + block[0] % 56,
+                Format::Q4K | Format::Q5K => {
+                    block[1] = 0x20 | (block[1] & 0x8f);
+                    block[3] = 0x20 | (block[3] & 0x8f);
+                }
+                Format::Q6K => block[209] = 0x20 | (block[209] & 0x8f),
                 _ => block[1] = 0x20 | (block[1] & 0x8f),
             }
         }
@@ -220,6 +232,314 @@ mod bench {
                 amortized,
                 total / amortized / 1e6,
                 tiny[runs / 2],
+            );
+        }
+        matrices(&gpu, model.as_ref(), runs, only);
+        head(&gpu, model.as_ref(), runs, only);
+    }
+
+    const MATRIX_FORMATS: [Format; 4] = [Format::Q4K, Format::Q5K, Format::Q6K, Format::Iq3Xxs];
+
+    /// The attention projections' (rows, cols): q and gate, k and v,
+    /// output, rel.
+    const MATRIX_SHAPES: [(usize, usize, &str); 4] = [
+        (3072, 2304, "attn_q"),
+        (1024, 2304, "attn_k"),
+        (2304, 3072, "attn_output"),
+        (384, 2304, "attn_rel"),
+    ];
+
+    /// The output head's rows in use: the vocabulary.
+    const VOCAB: usize = 200_058;
+    const HEAD_COLS: usize = 2304;
+
+    fn input(cols: usize) -> Vec<f32> {
+        noise(cols, 5)
+            .iter()
+            .map(|&b| (f32::from(b) - 127.5) / 128.0)
+            .collect()
+    }
+
+    /// Sorted wall times in milliseconds of `runs` batches of `repeat`
+    /// products each, every one of the whole matrix.
+    #[allow(clippy::too_many_arguments)]
+    fn time_plain(
+        gpu: &Gpu,
+        format: Format,
+        w: &Weights,
+        (rows, cols): (usize, usize),
+        x: &Floats,
+        y: &Floats,
+        repeat: usize,
+        runs: usize,
+    ) -> Vec<f64> {
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let start = Instant::now();
+            let mut batch = gpu.batch().unwrap();
+            for _ in 0..repeat {
+                batch
+                    .matvec(format, w, 0, rows, cols, 1.0, (x, 0), (y, 0))
+                    .unwrap();
+            }
+            batch.run().unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(f64::total_cmp);
+        times
+    }
+
+    /// The attention formats at the projections' shapes: a real tensor of
+    /// that format and shape when the model has one, generated blocks
+    /// otherwise.
+    fn matrices(gpu: &Gpu, model: Option<&Gguf>, runs: usize, only: &[String]) {
+        println!(
+            "{:<8} {:>12} {:>9} {:>10} {:>10} {:>9} {:>10} {:>9}  weights",
+            "format", "rows x cols", "MB", "min ms", "median ms", "GB/s", "in 10x ms", "GB/s"
+        );
+        for format in MATRIX_FORMATS {
+            if !only.is_empty() && !only.iter().any(|name| name == format.name()) {
+                continue;
+            }
+            for (rows, cols, kind) in MATRIX_SHAPES {
+                let bytes = rows * format.row_bytes(cols);
+                let tensor = model.and_then(|model| {
+                    model.tensors.iter().find(|t| {
+                        Format::from_ggml(t.kind.number) == Some(format)
+                            && t.dims.len() == 2
+                            && t.dims[0] as usize == cols
+                            && t.dims[1] as usize == rows
+                            && t.name.contains(".attn_")
+                    })
+                });
+                let (weights, from) = match (model, tensor) {
+                    (Some(model), Some(tensor)) => {
+                        let mut weights = vec![0u8; bytes];
+                        model
+                            .read_at(tensor, 0, &mut weights)
+                            .expect("read the tensor");
+                        (weights, tensor.name.clone())
+                    }
+                    _ => (generated(format, bytes), format!("generated, {kind} shape")),
+                };
+                let w = gpu.weights_from(&weights).unwrap();
+                drop(weights);
+                let mut x = gpu.floats(cols).unwrap();
+                x.set(&input(cols));
+                let y = gpu.floats(rows).unwrap();
+                time_plain(gpu, format, &w, (rows, cols), &x, &y, LONG, 30);
+                let one = time_plain(gpu, format, &w, (rows, cols), &x, &y, 1, runs);
+                let long = time_plain(
+                    gpu,
+                    format,
+                    &w,
+                    (rows, cols),
+                    &x,
+                    &y,
+                    LONG,
+                    runs.div_ceil(4),
+                );
+                let amortized = long[long.len() / 2] / LONG as f64;
+                let total = bytes as f64;
+                println!(
+                    "{:<8} {:>12} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.3} {:>9.1}  {from}",
+                    format.name(),
+                    format!("{rows}x{cols}"),
+                    total / 1e6,
+                    one[0],
+                    one[runs / 2],
+                    total / one[runs / 2] / 1e6,
+                    amortized,
+                    total / amortized / 1e6,
+                );
+            }
+        }
+    }
+
+    /// Page-aligned memory the device can read in place, so that a large
+    /// matrix is not held twice while it is handed over.
+    struct Pages {
+        ptr: NonNull<u8>,
+        layout: Layout,
+    }
+
+    // SAFETY: plain memory, written only before it is shared.
+    unsafe impl Send for Pages {}
+    unsafe impl Sync for Pages {}
+
+    impl Pages {
+        const PAGE: usize = 16384;
+
+        fn new(len: usize) -> Pages {
+            let layout =
+                Layout::from_size_align(len.div_ceil(Self::PAGE) * Self::PAGE, Self::PAGE).unwrap();
+            // SAFETY: a non-zero size.
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            Pages {
+                ptr: NonNull::new(ptr).expect("memory for the matrix"),
+                layout,
+            }
+        }
+
+        fn bytes_mut(&mut self, len: usize) -> &mut [u8] {
+            assert!(len <= self.layout.size());
+            // SAFETY: inside the allocation, which `&mut self` holds alone.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), len) }
+        }
+
+        fn bytes(&self, len: usize) -> &[u8] {
+            assert!(len <= self.layout.size());
+            // SAFETY: inside the allocation.
+            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), len) }
+        }
+
+        fn view(self: &Arc<Self>, gpu: &Gpu, len: usize) -> Weights {
+            let owner: Arc<dyn Send + Sync> = Arc::clone(self) as Arc<dyn Send + Sync>;
+            // SAFETY: whole pages from `alloc`, page-aligned, freed only
+            // when the last owner, which the view keeps, is dropped; not
+            // written while the view lives.
+            unsafe { gpu.weights_in(owner, self.ptr.as_ptr(), 0, len) }.unwrap()
+        }
+    }
+
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: allocated in `new` with this layout.
+            unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) }
+        }
+    }
+
+    /// An IEEE half from a float, rounding to nearest, ties to even: the
+    /// conversion model/accel.rs keeps the projections' halves with.
+    fn f32_to_f16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32;
+        let man = bits & 0x007f_ffff;
+        if exp == 255 {
+            return sign | 0x7c00 | if man != 0 { 0x200 } else { 0 };
+        }
+        let e = exp - 127 + 15;
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
+        let round = |kept: u32, rest: u32, half: u32| -> u16 {
+            let up = rest > half || (rest == half && kept & 1 == 1);
+            (kept + u32::from(up)) as u16
+        };
+        if e <= 0 {
+            if e < -10 {
+                return sign;
+            }
+            let m = (man | 0x0080_0000) >> (1 - e);
+            return sign | round(m >> 13, m & 0x1fff, 0x1000);
+        }
+        sign | round(((e as u32) << 10) | (man >> 13), man & 0x1fff, 0x1000)
+    }
+
+    /// The whole output head, one product to a batch: in Q4_K, and the same
+    /// weights decoded to halves.
+    fn head(gpu: &Gpu, model: Option<&Gguf>, runs: usize, only: &[String]) {
+        if !only.is_empty() && !only.iter().any(|name| name == "head" || name == "q4_K") {
+            return;
+        }
+        let format = Format::Q4K;
+        let rows = VOCAB;
+        let cols = HEAD_COLS;
+        let row_bytes = format.row_bytes(cols);
+        let bytes = rows * row_bytes;
+        let tensor = model.and_then(|model| {
+            model.tensor("output.weight").filter(|t| {
+                Format::from_ggml(t.kind.number) == Some(format) && t.dims[0] as usize == cols
+            })
+        });
+        let mut q = Pages::new(bytes);
+        let from = match (model, tensor) {
+            (Some(model), Some(tensor)) => {
+                model
+                    .read_at(tensor, 0, q.bytes_mut(bytes))
+                    .expect("read the head");
+                tensor.name.clone()
+            }
+            _ => {
+                q.bytes_mut(bytes)
+                    .copy_from_slice(&generated(format, bytes));
+                "generated".to_string()
+            }
+        };
+        let q = Arc::new(q);
+        // The same rows as halves, decoded on every core.
+        let half_bytes = rows * cols * 2;
+        let mut h = Pages::new(half_bytes);
+        {
+            let source = q.bytes(bytes);
+            let threads = std::thread::available_parallelism().map_or(4, usize::from);
+            let per = rows.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (part, out) in h
+                    .bytes_mut(half_bytes)
+                    .chunks_mut(per * cols * 2)
+                    .enumerate()
+                {
+                    scope.spawn(move || {
+                        let mut values = vec![0.0f32; cols];
+                        for (i, out) in out.chunks_exact_mut(cols * 2).enumerate() {
+                            quant::dequantize_row(
+                                format,
+                                source,
+                                cols,
+                                part * per + i,
+                                &mut values,
+                            );
+                            for (value, half) in values.iter().zip(out.chunks_exact_mut(2)) {
+                                half.copy_from_slice(&f32_to_f16(*value).to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let h = Arc::new(h);
+        let mut x = gpu.floats(cols).unwrap();
+        x.set(&input(cols));
+        let y = gpu.floats(rows).unwrap();
+        println!("output head, {rows} rows x {cols}, one product to a batch ({from}):");
+        println!(
+            "{:<8} {:>9} {:>10} {:>10} {:>9} {:>9}",
+            "format", "MB", "min ms", "median ms", "GB/s min", "GB/s med"
+        );
+        for (format, pages, len) in [(Format::Q4K, &q, bytes), (Format::F16, &h, half_bytes)] {
+            let w = pages.view(gpu, len);
+            time_plain(gpu, format, &w, (rows, cols), &x, &y, 1, 10);
+            let times = time_plain(gpu, format, &w, (rows, cols), &x, &y, 1, runs.div_ceil(2));
+            let total = len as f64;
+            let median = times[times.len() / 2];
+            // The product is right: the first, middle and last rows against
+            // the decoder, as a fraction of each row's sum of |w x|.
+            let xs = input(cols);
+            let mut decoded = vec![0.0f32; cols];
+            let mut worst = 0.0f64;
+            for row in [0, rows / 2, rows - 1] {
+                let want = quant::dot_row_f64(Format::Q4K, q.bytes(bytes), cols, row, &xs);
+                quant::dequantize_row(Format::Q4K, q.bytes(bytes), cols, row, &mut decoded);
+                let size: f64 = decoded
+                    .iter()
+                    .zip(&xs)
+                    .map(|(w, x)| f64::from((w * x).abs()))
+                    .sum();
+                worst = worst.max((f64::from(y.get()[row]) - want).abs() / size.max(1e-30));
+            }
+            if format == Format::Q4K {
+                assert!(worst <= 1e-5, "the Q4_K head is wrong: {worst:.2e}");
+            }
+            println!(
+                "{:<8} {:>9.1} {:>10.3} {:>10.3} {:>9.1} {:>9.1}  rows 0, mid, last off by {worst:.1e}",
+                format.name(),
+                total / 1e6,
+                times[0],
+                median,
+                total / times[0] / 1e6,
+                total / median / 1e6,
             );
         }
     }

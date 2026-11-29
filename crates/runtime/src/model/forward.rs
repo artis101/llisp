@@ -4,7 +4,7 @@
 //! names a [`Trace`] reports, so a recording of the reference can be
 //! compared stage by stage.
 
-use super::{Dense, Experts, Layer, Loop, Model};
+use super::{Dense, Experts, Layer, Loop, Model, graph::DevState};
 use crate::quant;
 
 /// What enters at a position.
@@ -56,8 +56,11 @@ impl Slot {
 }
 
 /// Everything a sequence carries from one position to the next.
-#[derive(Debug, Clone)]
 pub struct State {
+    /// The sequence's memory on the device, when the model's positions
+    /// run there; then `slots` stay empty.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    dev: Option<DevState>,
     /// Positions from 0 that are never let go of: see [`State::pin`].
     pinned: usize,
     pos: usize,
@@ -90,7 +93,15 @@ impl State {
             head_k: Vec::new(),
             head_v: Vec::new(),
         };
+        #[cfg(target_os = "macos")]
+        let dev = match (&model.graph, &model.accel) {
+            (Some(graph), Some(accel)) => graph.state(model, accel).ok(),
+            _ => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let dev = None;
         State {
+            dev,
             pinned: 0,
             pos: 0,
             slots: vec![slot; hp.slots()],
@@ -106,6 +117,13 @@ impl State {
 
     /// A point this sequence can be taken back to.
     pub fn mark(&self) -> Mark {
+        #[cfg(target_os = "macos")]
+        if let Some(dev) = &self.dev {
+            return Mark {
+                pos: self.pos,
+                hist: vec![dev.hist().to_vec()],
+            };
+        }
         Mark {
             pos: self.pos,
             hist: self.slots.iter().map(|slot| slot.hist.clone()).collect(),
@@ -116,6 +134,17 @@ impl State {
     /// every position since. False, with nothing changed, when a windowed
     /// slot has already let go of positions the mark would need.
     pub fn rewind(&mut self, mark: &Mark) -> bool {
+        // On the device every position's keys and values are kept, so
+        // going back is the history and the count.
+        #[cfg(target_os = "macos")]
+        if let Some(dev) = &mut self.dev {
+            if mark.pos > self.pos || mark.hist.len() != 1 {
+                return false;
+            }
+            dev.set_hist(&mark.hist[0]);
+            self.pos = mark.pos;
+            return true;
+        }
         if mark.pos > self.pos || mark.hist.len() != self.slots.len() {
             return false;
         }
@@ -164,6 +193,10 @@ impl State {
 
     /// Bytes held, for the memory report.
     pub fn bytes(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if let Some(dev) = &self.dev {
+            return dev.bytes();
+        }
         self.slots
             .iter()
             .map(|slot| {
@@ -768,6 +801,14 @@ impl Model {
                 embd.to_vec()
             }
         };
+        #[cfg(target_os = "macos")]
+        if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
+            let hidden = self
+                .step_on_device(graph, accel, dev, state.pos, &cur, trace)
+                .expect("the device runs the position");
+            state.pos += 1;
+            return hidden;
+        }
         let (start, end) = (hp.loop_start, hp.loop_end);
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         for il in 0..start {

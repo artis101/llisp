@@ -24,7 +24,29 @@ struct MatvecParams {
     uint rows;
     uint cols;
     float scale;
+    uint x_stride;      // floats from one slot's input to the next
+    uint expert_bytes;  // bytes of one expert's matrix; 0 for a plain one
+    uint first_id;      // where this product's slots start in `ids`
 };
+
+// One dispatch can hold several products of the same shape, "slots": the
+// same matrix kind applied for each of the experts a position chose. Slot
+// `s` reads the expert named by ids[first_id + s], takes its input
+// `x_stride` floats after the previous slot's and writes its `rows`
+// outputs after the previous slot's. It is `rows * slots` threadgroups;
+// group g is row g % rows of slot g / rows. A plain matrix is one slot,
+// with an `ids` of zero and a `scales` of one.
+//
+//   buffer 4  ids, one uint per slot: which expert
+//   buffer 5  scales, one float per expert, multiplied into the product
+#define MATVEC_SLOT \
+    const uint slot = group.x / p.rows; \
+    const uint row = group.x % p.rows; \
+    const uint expert = ids[p.first_id + slot]; \
+    w += ulong(expert) * p.expert_bytes; \
+    x += slot * p.x_stride; \
+    y += slot * p.rows; \
+    const float row_scale = p.scale * scales[expert];
 
 #define LANES 32
 
@@ -50,10 +72,10 @@ static inline void x8(device const float *x, thread float4 &lo, thread float4 &h
 }
 
 // Writes a row's sum: the lanes' partial sums, added, times the scale.
-static inline void write_row(device float *y, constant MatvecParams &p, uint row, float sum, ushort lane) {
+static inline void write_row(device float *y, float scale, uint row, float sum, ushort lane) {
     const float total = simd_sum(sum);
     if (lane == 0) {
-        y[row] = total * p.scale;
+        y[row] = total * scale;
     }
 }
 

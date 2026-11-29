@@ -60,13 +60,13 @@ mod imp {
 
     /// A matrix on the device, in Q8_0 or as halves.
     pub(crate) struct DevMatrix {
-        weights: Weights,
-        format: Format,
+        pub(in crate::model) weights: Weights,
+        pub(in crate::model) format: Format,
     }
 
     /// An expert tensor on the device, in the file's format.
     pub(crate) struct DevExperts {
-        weights: Weights,
+        pub(in crate::model) weights: Weights,
     }
 
     struct Scratch {
@@ -80,7 +80,7 @@ mod imp {
     }
 
     pub(crate) struct Accel {
-        gpu: Gpu,
+        pub(in crate::model) gpu: Gpu,
         scratch: Mutex<Scratch>,
     }
 
@@ -132,10 +132,11 @@ mod imp {
             map: &Arc<Mmap>,
             start: usize,
             len: usize,
+            format: Format,
         ) -> Result<DevMatrix> {
             Ok(DevMatrix {
                 weights: self.view(map, start, len)?,
-                format: Format::Q8_0,
+                format,
             })
         }
 
@@ -302,6 +303,7 @@ mod imp {
             _: &Arc<Mmap>,
             _: usize,
             _: usize,
+            _: Format,
         ) -> Result<DevMatrix> {
             match self.0 {}
         }
