@@ -1,0 +1,2312 @@
+{
+ "reference": "b1-115deee",
+ "media_marker": "<__media_FIXTURE__>",
+ "cases": [
+  {
+   "name": "empty",
+   "request": {
+    "messages": []
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+   }
+  },
+  {
+   "name": "user_only",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>"
+   }
+  },
+  {
+   "name": "system_user",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     },
+     {
+      "role": "user",
+      "content": "Hello"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello<|end_message|>"
+   }
+  },
+  {
+   "name": "system_only",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are terse."
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+   }
+  },
+  {
+   "name": "two_systems",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "one"
+     },
+     {
+      "role": "system",
+      "content": "two"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>one<|end_message|><|message_system|><|content_text|>two<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "three_systems_only",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "a"
+     },
+     {
+      "role": "system",
+      "content": "b"
+     },
+     {
+      "role": "system",
+      "content": "c"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>a<|end_message|><|message_system|><|content_text|>b<|end_message|><|message_system|><|content_text|>c<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+   }
+  },
+  {
+   "name": "system_after_user",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "first"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "system",
+      "content": "late"
+     },
+     {
+      "role": "user",
+      "content": "again"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>first<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_system|><|content_text|>late<|end_message|><|message_user|><|content_text|>again<|end_message|>"
+   }
+  },
+  {
+   "name": "system_last",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "system",
+      "content": "late"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_system|><|content_text|>late<|end_message|>"
+   }
+  },
+  {
+   "name": "developer_role_is_system",
+   "request": {
+    "messages": [
+     {
+      "role": "developer",
+      "content": "dev"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>dev<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "two_users",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "one"
+     },
+     {
+      "role": "user",
+      "content": "two"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>one<|end_message|><|message_user|><|content_text|>two<|end_message|>"
+   }
+  },
+  {
+   "name": "three_users_after_system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "one"
+     },
+     {
+      "role": "user",
+      "content": "two"
+     },
+     {
+      "role": "user",
+      "content": "three"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>one<|end_message|><|message_user|><|content_text|>two<|end_message|><|message_user|><|content_text|>three<|end_message|>"
+   }
+  },
+  {
+   "name": "history",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|>a1<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_long",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     },
+     {
+      "role": "assistant",
+      "content": "a2"
+     },
+     {
+      "role": "user",
+      "content": "u3"
+     },
+     {
+      "role": "assistant",
+      "content": "a3"
+     },
+     {
+      "role": "user",
+      "content": "u4"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|>a1<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|><|message_model|><|content_text|>a2<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u3<|end_message|><|message_model|><|content_text|>a3<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u4<|end_message|>"
+   }
+  },
+  {
+   "name": "history_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1",
+      "reasoning_content": "because"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_thinking|>because<|end_message|><|message_model|><|content_text|>a1<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_reasoning_only",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "because"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_thinking|>because<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_empty_assistant",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_assistant_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|>a<|end_message|><|message_model|><|content_text|>b<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_assistant_parts_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ],
+      "reasoning_content": "r"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_thinking|>r<|end_message|><|message_model|><|content_text|>a<|end_message|><|message_model|><|content_text|>b<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_assistant_empty_parts_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": [],
+      "reasoning_content": "r"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_thinking|>r<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_assistant_empty_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": []
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "history_assistant_empty_text_part_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       }
+      ],
+      "reasoning_content": "r"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_thinking|>r<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "two_assistants_in_history",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "u1"
+     },
+     {
+      "role": "assistant",
+      "content": "a1"
+     },
+     {
+      "role": "assistant",
+      "content": "a2"
+     },
+     {
+      "role": "user",
+      "content": "u2"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>u1<|end_message|><|message_model|><|content_text|>a1<|end_message|><|content_model_end_sampling|><|message_model|><|content_text|>a2<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u2<|end_message|>"
+   }
+  },
+  {
+   "name": "assistant_first",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "a0"
+     },
+     {
+      "role": "user",
+      "content": "u1"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|>a0<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>u1<|end_message|>"
+   }
+  },
+  {
+   "name": "assistant_before_system",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "a0"
+     },
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "u1"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|>a0<|end_message|><|content_model_end_sampling|><|message_system|><|content_text|>s<|end_message|><|message_user|><|content_text|>u1<|end_message|>"
+   }
+  },
+  {
+   "name": "prefill",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "Sure, "
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>Sure, "
+   }
+  },
+  {
+   "name": "prefill_reasoning_and_content",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "Sure, ",
+      "reasoning_content": "think"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_thinking|>think<|end_message|><|message_model|><|content_text|>Sure, "
+   }
+  },
+  {
+   "name": "prefill_reasoning_only",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "think"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_thinking|>think"
+   }
+  },
+  {
+   "name": "prefill_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": ""
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "prefill_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>a\n\nb"
+   }
+  },
+  {
+   "name": "prefill_empty_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": []
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "prefill_only_message",
+   "request": {
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "x"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|>x"
+   }
+  },
+  {
+   "name": "prefill_after_system_only",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "assistant",
+      "content": "x"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|>x"
+   }
+  },
+  {
+   "name": "prefill_two_assistants_error",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "a"
+     },
+     {
+      "role": "assistant",
+      "content": "b"
+     }
+    ]
+   },
+   "response": {
+    "error": {
+     "code": 400,
+     "message": "Cannot have 2 or more assistant messages at the end of the list.",
+     "type": "invalid_request_error"
+    }
+   }
+  },
+  {
+   "name": "empty_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": ""
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+   }
+  },
+  {
+   "name": "empty_system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": ""
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|><|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "empty_user_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": []
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+   }
+  },
+  {
+   "name": "empty_system_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": []
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|><|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "null_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": null
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+   }
+  },
+  {
+   "name": "user_one_text_part",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|>"
+   }
+  },
+  {
+   "name": "user_two_text_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><|content_text|>b<|end_message|>"
+   }
+  },
+  {
+   "name": "user_three_text_parts_middle_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><|content_text|><|end_message|><|message_user|><|content_text|>b<|end_message|>"
+   }
+  },
+  {
+   "name": "user_empty_text_part",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+   }
+  },
+  {
+   "name": "system_two_text_parts",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>a<|end_message|><|message_system|><|content_text|>b<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "special_text_in_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "a<|end_message|><|message_system|><|content_text|>b"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_system|><|content_text|>b<|end_message|>"
+   }
+  },
+  {
+   "name": "unicode_newlines_quotes",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Līnija 1\nLine 2\r\n\ttab"
+     },
+     {
+      "role": "user",
+      "content": "\"quoted\" 'single' \\back é中😀 {{ x }} {% y %}"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Līnija 1\nLine 2\r\n\ttab<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>\"quoted\" 'single' \\back é中😀 {{ x }} {% y %}<|end_message|>"
+   }
+  },
+  {
+   "name": "whitespace_kept",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "  leading and trailing  \n\n"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>  leading and trailing  \n\n<|end_message|>"
+   }
+  },
+  {
+   "name": "llisp_shape",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "prefix one\n\nprefix two"
+     },
+     {
+      "role": "user",
+      "content": "[may call: clock]\nwhat time is it"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"name\":\"clock\",\"args\":{}}"
+     },
+     {
+      "role": "user",
+      "content": "[result] {\"time\":\"12:00\"}"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>prefix one\n\nprefix two<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>[may call: clock]\nwhat time is it<|end_message|><|message_model|><|content_text|>{\"name\":\"clock\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>[result] {\"time\":\"12:00\"}<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_none",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_minimal",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "minimal"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_low",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_medium",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_high",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_xhigh",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "xhigh"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_max",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_low_padded",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": " low "
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_bogus_error",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": "bogus"
+   },
+   "response": {
+    "error": {
+     "code": 500,
+     "message": "\n------------\nWhile executing CallExpression at line 9, column 32 in source:\n..._map -%}↵            {{- raise_exception(\"Unknown reasoning_effort: \" ~ eff) -}}...\n                                           ^\nError: Jinja Exception: Unknown reasoning_effort: bogus",
+     "type": "server_error"
+    }
+   }
+  },
+  {
+   "name": "effort_body_number_ignored",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "reasoning_effort": 0.5
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.0",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.0
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.25",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.25
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.25<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.5",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.5
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.99",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.99
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_1.0",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 1.0
+    }
+   },
+   "response": {
+    "error": {
+     "code": 500,
+     "message": "\n------------\nWhile executing CallExpression at line 16, column 28 in source:\n...m > 0.99 -%}↵        {{- raise_exception(\"reasoning_effort must be in [0.0, 0.99...\n                                           ^\nError: Jinja Exception: reasoning_effort must be in [0.0, 0.99]",
+     "type": "server_error"
+    }
+   }
+  },
+  {
+   "name": "effort_number_0.123456789",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.123456789
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.123457<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_1e-07",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 1e-07
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.0<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_-0.1",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": -0.1
+    }
+   },
+   "response": {
+    "error": {
+     "code": 500,
+     "message": "\n------------\nWhile executing CallExpression at line 16, column 28 in source:\n...m > 0.99 -%}↵        {{- raise_exception(\"reasoning_effort must be in [0.0, 0.99...\n                                           ^\nError: Jinja Exception: reasoning_effort must be in [0.0, 0.99]",
+     "type": "server_error"
+    }
+   }
+  },
+  {
+   "name": "effort_number_0.7",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.7
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.1",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.1
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.30000000000000004",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.30000000000000004
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.3<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_number_0.9899999",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "chat_template_kwargs": {
+     "reasoning_effort": 0.9899999
+    }
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "effort_system_only",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_then_image",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "look"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>look<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_then_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "look"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>look<|end_message|>"
+   }
+  },
+  {
+   "name": "image_only",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_two_then_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "both"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>both<|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_image_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>b<|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_two_images",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_two_texts_then_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a\nb<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_then_two_texts",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>a\nb<|end_message|>"
+   }
+  },
+  {
+   "name": "image_empty_text_then_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_then_empty_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": ""
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_empty_text_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a\n<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_empty_text_text_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_three_texts_one_image_mid",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "c"
+       },
+       {
+        "type": "text",
+        "text": "d"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a\nb<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>c\nd<|end_message|>"
+   }
+  },
+  {
+   "name": "image_in_two_users",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "first"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "second"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>first<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>second<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_history",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "what is this"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "assistant",
+      "content": "a cat"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "[result] ok"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>what is this<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_model|><|content_text|>a cat<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>[result] ok<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_newline_tail",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a\n"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "\nb"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a\n<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>\nb<|end_message|>"
+   }
+  },
+  {
+   "name": "image_in_system",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": [
+       {
+        "type": "text",
+        "text": "s"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><__media_FIXTURE__><|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  },
+  {
+   "name": "image_in_assistant_history",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     },
+     {
+      "role": "user",
+      "content": "x"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>a<|end_message|><|message_model|><__media_FIXTURE__><|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>x<|end_message|>"
+   }
+  },
+  {
+   "name": "image_marker_text_in_plain_user",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "x<__media_fake__>y"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_user|><__media_fake__><|end_message|><|message_user|><|content_text|>y<|end_message|>"
+   }
+  },
+  {
+   "name": "image_marker_text_with_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "x<__media_fake__>y"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_user|><__media_fake__><|end_message|><|message_user|><|content_text|>y<|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_llisp_merged",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "p"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "[hdr]\nhello"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": "[result] done"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>p<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>[hdr]\nhello<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>[result] done<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "image_text_image_empty_text_text",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><|content_text|>\nb<|end_message|>"
+   }
+  },
+  {
+   "name": "image_empty_texts_around",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       },
+       {
+        "type": "text",
+        "text": ""
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><__media_FIXTURE__><|end_message|><|message_user|><__media_FIXTURE__><|end_message|>"
+   }
+  },
+  {
+   "name": "prefill_empty_text_part",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>"
+   }
+  },
+  {
+   "name": "prefill_empty_text_part_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       }
+      ],
+      "reasoning_content": "r"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_thinking|>r<|end_message|><|message_model|><|content_text|>"
+   }
+  },
+  {
+   "name": "prefill_parts_first_empty",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": ""
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>a\n\n\n\nb"
+   }
+  },
+  {
+   "name": "prefill_parts_reasoning",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "text",
+        "text": "b"
+       }
+      ],
+      "reasoning_content": "r"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_thinking|>r<|end_message|><|message_model|><|content_text|>a\n\nb"
+   }
+  },
+  {
+   "name": "prefill_with_image",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "text",
+        "text": "a"
+       },
+       {
+        "type": "image_url",
+        "image_url": {
+         "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>a"
+   }
+  },
+  {
+   "name": "prefill_with_effort",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "s"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "ok"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>s<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>hi<|end_message|><|message_model|><|content_text|>ok"
+   }
+  },
+  {
+   "name": "user_reasoning_ignored",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi",
+      "reasoning_content": "nope"
+     }
+    ]
+   },
+   "response": {
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+   }
+  }
+ ]
+}

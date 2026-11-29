@@ -57,7 +57,9 @@ fn engine(config: &Config) -> Result<Box<dyn Engine>, Box<dyn Error>> {
         EngineConfig::Remote { base_url, .. } => {
             Box::new(RemoteEngine::new(base_url).with_media_dir(config.state_dir.join("media")))
         }
-        EngineConfig::Edge { .. } => Box::new(EdgeRuntime::for_this_device()?),
+        EngineConfig::Edge { .. } => {
+            Box::new(EdgeRuntime::for_this_device()?.with_media_dir(config.state_dir.join("media")))
+        }
     })
 }
 

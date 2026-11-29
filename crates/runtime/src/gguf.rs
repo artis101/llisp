@@ -777,6 +777,102 @@ impl Reader {
     }
 }
 
+/// Metadata arrays. [`Gguf::open`] steps over them, since most are large and
+/// few are wanted; these read one on request by walking the metadata of the
+/// file again. The tokenizer's vocabulary is the caller.
+impl Gguf {
+    /// The elements of an array of strings, as the bytes the file holds
+    /// (ggml does not check their encoding). `None` when the key is missing;
+    /// an error when it is something other than an array of strings.
+    pub fn string_array(&self, key: &str) -> Result<Option<Vec<Vec<u8>>>> {
+        let Some((mut reader, element, len)) = self.array_at(key)? else {
+            return Ok(None);
+        };
+        if element != STRING {
+            return invalid(format!(
+                "`{key}` is an array of {}, not of strings",
+                VALUE_TYPES[element as usize].1
+            ));
+        }
+        let what = format!("the value of `{key}`");
+        // At least a length each must still be in the file.
+        if len > (reader.len - reader.at) / 8 {
+            return Err(GgufError::Truncated(what));
+        }
+        let mut strings = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let bytes = reader.string_len(&what)?;
+            let mut string = vec![0u8; bytes as usize];
+            reader.file.read_exact(&mut string)?;
+            reader.at += bytes;
+            strings.push(string);
+        }
+        Ok(Some(strings))
+    }
+
+    /// The elements of an array of integers of any width. `None` when the
+    /// key is missing; an error when it is not an array of integers.
+    pub fn integer_array(&self, key: &str) -> Result<Option<Vec<i64>>> {
+        let Some((mut reader, element, len)) = self.array_at(key)? else {
+            return Ok(None);
+        };
+        let (_, name, size) = VALUE_TYPES[element as usize];
+        if !matches!(element, 0..=5 | 10 | 11) {
+            return invalid(format!("`{key}` is an array of {name}, not of integers"));
+        }
+        let what = format!("the value of `{key}`");
+        if len > (reader.len - reader.at) / size {
+            return Err(GgufError::Truncated(what));
+        }
+        let mut integers = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let Some(integer) = reader.scalar(element, &what)?.as_i64() else {
+                return invalid(format!("`{key}` holds an integer too large to use"));
+            };
+            integers.push(integer);
+        }
+        Ok(Some(integers))
+    }
+
+    /// A reader standing at the first element of the array stored under
+    /// `key`, with the element type and the element count.
+    fn array_at(&self, key: &str) -> Result<Option<(Reader, u32, u64)>> {
+        match self.get(key) {
+            None => return Ok(None),
+            Some(Value::Array { .. }) => {}
+            Some(_) => return invalid(format!("`{key}` is not an array")),
+        }
+        let file = File::open(&self.path)?;
+        let len = file.metadata()?.len();
+        let mut reader = Reader {
+            file: BufReader::with_capacity(1 << 16, file),
+            at: 0,
+            len,
+        };
+        // The magic, the version and the two counts.
+        let _: [u8; 24] = reader.array("the header")?;
+        for _ in 0..self.metadata.len() {
+            let name = reader.string("a metadata key")?;
+            if name != key {
+                reader.value(&name)?;
+                continue;
+            }
+            let what = format!("the value of `{key}`");
+            if reader.value_type(key)? != ARRAY {
+                break;
+            }
+            let element = reader.value_type(key)?;
+            let len = reader.u64(&what)?;
+            if element == ARRAY || len > MAX_ARRAY {
+                break;
+            }
+            return Ok(Some((reader, element, len)));
+        }
+        // The file is not the one that was opened.
+        invalid(format!("`{key}` is no longer where it was in the file"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
