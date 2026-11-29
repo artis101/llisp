@@ -31,11 +31,35 @@ struct Slot {
     k: Vec<f32>,
     v: Vec<f32>,
     first: usize,
+    /// Keys and values of the positions from 0, kept apart once `k` and
+    /// `v` have let go of them: the pinned head of the sequence.
+    head_k: Vec<f32>,
+    head_v: Vec<f32>,
+}
+
+impl Slot {
+    /// Where position `p` is: its keys and values, one `kv` run each.
+    fn at(&self, p: usize, kv: usize) -> (&[f32], &[f32]) {
+        if p >= self.first {
+            let at = (p - self.first) * kv;
+            (&self.k[at..at + kv], &self.v[at..at + kv])
+        } else {
+            let at = p * kv;
+            (&self.head_k[at..at + kv], &self.head_v[at..at + kv])
+        }
+    }
+
+    /// How many positions from 0 the head holds.
+    fn head_len(&self, kv: usize) -> usize {
+        self.head_k.len() / kv
+    }
 }
 
 /// Everything a sequence carries from one position to the next.
 #[derive(Debug, Clone)]
 pub struct State {
+    /// Positions from 0 that are never let go of: see [`State::pin`].
+    pinned: usize,
     pos: usize,
     slots: Vec<Slot>,
     kv: usize,
@@ -63,8 +87,11 @@ impl State {
             k: Vec::new(),
             v: Vec::new(),
             first: 0,
+            head_k: Vec::new(),
+            head_v: Vec::new(),
         };
         State {
+            pinned: 0,
             pos: 0,
             slots: vec![slot; hp.slots()],
             kv: hp.kv_width(),
@@ -95,28 +122,54 @@ impl State {
         // Keys and values only ever grow at the end, so going back is a
         // cut. The convolution history is overwritten as it goes, so it is
         // the part a mark has to carry.
-        if self
-            .slots
-            .iter()
-            .any(|slot| slot.first > 0 && slot.first + self.window > mark.pos + 1)
-        {
+        //
+        // A windowed slot must still hold the window before the mark:
+        // in what it kept at the end, or in the pinned head.
+        let (kv, window) = (self.kv, self.window);
+        let reachable = |slot: &Slot| {
+            let lowest = mark.pos.saturating_sub(window - 1);
+            lowest >= slot.first || slot.first.min(mark.pos) <= slot.head_len(kv)
+        };
+        if !self.slots.iter().all(reachable) {
             return false;
         }
         for (slot, hist) in self.slots.iter_mut().zip(&mark.hist) {
-            let keep = mark.pos.saturating_sub(slot.first) * self.kv;
-            slot.k.truncate(keep);
-            slot.v.truncate(keep);
+            if mark.pos >= slot.first {
+                let keep = (mark.pos - slot.first) * kv;
+                slot.k.truncate(keep);
+                slot.v.truncate(keep);
+            } else {
+                // The cut is inside the head; the sequence goes on from it.
+                slot.k.clear();
+                slot.v.clear();
+                slot.first = mark.pos;
+            }
+            // Whatever the head held past the cut is another sequence's.
+            let head = slot.head_len(kv).min(mark.pos) * kv;
+            slot.head_k.truncate(head);
+            slot.head_v.truncate(head);
             slot.hist.clone_from(hist);
         }
+        self.pinned = self.pinned.min(mark.pos);
         self.pos = mark.pos;
         true
+    }
+
+    /// Keeps everything evaluated so far for good: a windowed layer
+    /// lets go of what falls out of its window, except these positions.
+    /// For the warm prefix, which every later sequence starts with.
+    pub fn pin(&mut self) {
+        self.pinned = self.pos;
     }
 
     /// Bytes held, for the memory report.
     pub fn bytes(&self) -> usize {
         self.slots
             .iter()
-            .map(|slot| 4 * (slot.hist.len() + slot.k.capacity() + slot.v.capacity()))
+            .map(|slot| {
+                let kept = slot.k.capacity() + slot.v.capacity() + 2 * slot.head_k.len();
+                4 * (slot.hist.len() + kept)
+            })
             .sum()
     }
 }
@@ -461,6 +514,7 @@ impl Model {
         let hp = &self.hp;
         let layer = &self.layers[ip];
         let pos = state.pos;
+        let pinned = state.pinned;
         let cache = &mut state.slots[slot];
         let (e, d, kv) = (hp.n_embd, hp.head_dim, hp.kv_width());
         let label = slot as i32;
@@ -563,6 +617,12 @@ impl Model {
         if !layer.full && pos - cache.first >= 2 * hp.window {
             // Nothing further back than the window is ever read again.
             let drop = pos - cache.first - (hp.window - 1);
+            if cache.first == 0 && cache.head_k.is_empty() && pinned > 0 {
+                // The pinned head is kept, apart from the window.
+                let head = pinned.min(drop) * kv;
+                cache.head_k.extend_from_slice(&cache.k[..head]);
+                cache.head_v.extend_from_slice(&cache.v[..head]);
+            }
             cache.k.drain(..drop * kv);
             cache.v.drain(..drop * kv);
             cache.first += drop;
@@ -570,14 +630,14 @@ impl Model {
         cache.k.extend_from_slice(&k);
         cache.v.extend_from_slice(&v);
         let oldest = if layer.full {
-            cache.first
+            0
         } else {
-            cache.first.max((pos + 1).saturating_sub(hp.window))
+            (pos + 1).saturating_sub(hp.window)
         };
 
         let kq_scale = 1.0 / (d as f32).sqrt();
         let group = hp.n_head / hp.n_head_kv;
-        let (first, keys, values) = (cache.first, &cache.k, &cache.v);
+        let seen = &*cache;
         let heads: Vec<Vec<f32>> = {
             let attend = |h: usize| -> Vec<f32> {
                 let g = h / group;
@@ -588,7 +648,7 @@ impl Model {
                 // joins the denominator.
                 let scores: Vec<f32> = (oldest..=pos)
                     .map(|p0| {
-                        let at = (p0 - first) * kv + g * d;
+                        let keys = &seen.at(p0, kv).0[g * d..(g + 1) * d];
                         let distance = pos - p0;
                         let bias = if distance < hp.extent {
                             dot(
@@ -598,7 +658,7 @@ impl Model {
                         } else {
                             0.0
                         };
-                        kq_scale * dot(query, &keys[at..at + d]) + (bias - sinks[h])
+                        kq_scale * dot(query, keys) + (bias - sinks[h])
                     })
                     .collect();
                 let max = scores.iter().copied().fold(0.0f32, f32::max);
@@ -607,8 +667,8 @@ impl Model {
                 for (p0, score) in (oldest..=pos).zip(&scores) {
                     let w = (score - max).exp();
                     total += f64::from(w);
-                    let at = (p0 - first) * kv + g * d;
-                    for (value, x) in out.iter_mut().zip(&values[at..at + d]) {
+                    let values = &seen.at(p0, kv).1[g * d..(g + 1) * d];
+                    for (value, x) in out.iter_mut().zip(values) {
                         *value += w * x;
                     }
                 }

@@ -300,10 +300,17 @@ impl Loaded {
         while self.marks.last().is_some_and(|mark| mark.pos() > limit) {
             self.marks.pop();
         }
-        let rewound = match self.marks.last() {
-            Some(mark) => self.state.rewind(mark),
-            None => false,
-        };
+        // The latest mark the state can still go back to. A long run may
+        // have let go of what a late mark needs; the warm prefix is pinned
+        // and can always be returned to.
+        let mut rewound = false;
+        while let Some(mark) = self.marks.last() {
+            if self.state.rewind(mark) {
+                rewound = true;
+                break;
+            }
+            self.marks.pop();
+        }
         if !rewound {
             self.state = State::new(&self.model);
             self.marks = vec![self.state.mark()];
@@ -528,6 +535,14 @@ impl Engine for EdgeRuntime {
             }
             parser.finish()
         };
+        if std::env::var_os("LLISP_TRACE_TOKENS").is_some() {
+            // The raw turn, control tokens spelled out, for debugging.
+            let raw: Vec<u8> = generated
+                .iter()
+                .flat_map(|&id| loaded.tokenizer.token_to_text(id).to_vec())
+                .collect();
+            eprintln!("turn: {}", String::from_utf8_lossy(&raw));
+        }
         let mut output = output(&parsed.content);
         // A turn cut off in the middle of a call is a fragment of JSON,
         // not an answer: no text, which the shell records as the limit.
@@ -563,7 +578,9 @@ impl Engine for EdgeRuntime {
 /// it, and every later turn finds it already there.
 impl PrefixCache for EdgeRuntime {
     fn save(&mut self, _key: &str, prefix: &[Segment]) -> Result<()> {
-        self.prepare(prefix).map(|_| ())
+        self.prepare(prefix)?;
+        self.loaded()?.state.pin();
+        Ok(())
     }
 
     fn restore(&mut self, _key: &str) -> Result<bool> {

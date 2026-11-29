@@ -21,11 +21,14 @@ A minimal version runs end to end on an Apple silicon Mac with a real model:
 - A timer wakes it to look at each camera and note what is there.
 - Every run leaves a complete audit record, and a restart loses nothing.
 
-Inference goes through llama.cpp's `llama-server` for now, behind the engine
-interface. The project's own runtime is under way: it reads GGUF files, and
-its four Metal kernels pass the correctness suite on generated data and on
-the real weights of Inkling 2 Mini's expert layers. They decode 37.6% of that
-file's bytes. None of it runs a model yet.
+Inference runs on the project's own engine, `EdgeRuntime`: the model's
+graph, tokenizer, chat format, grammar-constrained sampling and image
+projector are written here, and the heavy products run in Metal kernels on
+the weights as the file stores them. It was built against llama.cpp as the
+reference and is measured against recordings of it; llama.cpp is not needed
+to run. On an M4 Mac mini it generates 8 to 10 tokens a second with Inkling
+2 Mini, about half of what llama.cpp reaches on the same machine. A remote
+`llama-server` can still be used instead, behind the same interface.
 
 ## Run it
 
@@ -39,9 +42,10 @@ cargo run -- demo
 cargo test --workspace
 ```
 
-With a model, start a `llama-server` with a GGUF model and its projector,
-point `engine` in the config at it, put a token of at least 16 characters in
-`config/token`, then:
+With a model, set `engine` in the config to
+`{"kind": "edge", "model": {"name": ..., "path": ..., "projector": ...}}`
+with the GGUF model and its projector, put a token of at least 16
+characters in `config/token`, then:
 
 ```bash
 cargo run --release -- serve
@@ -114,8 +118,9 @@ crates/
   core/      the vocabulary: Message, Policy, Limits, Effect, CapabilitySpec
   engine/    the Engine trait: 4 required operations, 7 optional ones with
              a fallback each; a remote engine for llama-server, a scripted mock
-  runtime/   the project's own edge runtime: the Metal device layer and its
-             kernels, the GGUF reader, memory planner; kernels/ holds shaders
+  runtime/   the project's own engine: the model graph, weight decoders,
+             tokenizer, chat format, sampler, image projector, the Metal
+             layer and its kernels, the GGUF reader; kernels/ holds shaders
   caps/      the capability host: registry, the policy check on every call,
              state areas, the media store, load checks, MCP manifests
   plugins/   capabilities outside the core, loaded by name: notes
@@ -168,12 +173,17 @@ Each of these is a type or a test, not a convention.
 
 ## What is not here yet
 
-- **The own runtime does not run a model.** Inference is `llama-server`
-  behind `RemoteEngine`. `EdgeRuntime` has a Metal device layer and four
-  matvec kernels (Q4_0, Q2_0, NVFP4, MXFP4), plain and untuned, compiled from
-  source when the device opens. The codebook formats (most of what is left
-  of the expert layers), attention, norms, routing and the model graph are
-  still to write. There is no CUDA layer.
+- **The engine runs one model and is not fast yet.** It evaluates
+  Inkling 2 Mini (`inkling2_loop`) and nothing else. The large products run
+  on the GPU, but attention and the small vector steps run on the processor
+  between them, so every layer waits on the device three times. Moving the
+  whole position onto the device is the next step. Images are projected on
+  the processor, a few seconds each. There is no CUDA layer.
+- **Parity is measured, not proven.** Against recordings of llama.cpp the
+  engine picks the same next token on 94 of 98 positions of a chat prompt,
+  where llama.cpp's own two runs of it differ by as much. The decoders,
+  tokenizer, chat format and grammar matcher match the reference exactly on
+  what was tested.
 - **Frames come from an `ffmpeg` program**, not from an in-process decoder.
   It is run with a fixed argument vector and a hard timeout, and its output
   is never read into a message. Hardware decode is requested and falls back

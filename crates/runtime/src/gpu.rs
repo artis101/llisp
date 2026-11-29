@@ -40,21 +40,57 @@ const LANES: usize = 32;
 /// What every kernel's source starts with.
 const COMMON: &str = include_str!("../kernels/gpu/common.metal");
 
-/// The matvec kernel for each weight format that has one: the format, its
-/// source file and the kernel's name in it.
-const MATVEC: &[(Format, &str, &str)] = &[
-    (
-        Format::Q8_0,
-        include_str!("../kernels/gpu/q8_0.metal"),
-        "matvec_q8_0",
-    ),
-    (
-        Format::F16,
-        include_str!("../kernels/gpu/f16.metal"),
-        "matvec_f16",
-    ),
+/// How one format's matvec kernel is built.
+struct Matvec {
+    format: Format,
+    /// Source compiled between `common.metal` and the kernel's own: the
+    /// lookup tables it reads, or nothing.
+    prelude: &'static str,
+    source: &'static str,
+    name: &'static str,
+    /// What the first weight's address must be a multiple of: the widest
+    /// word the kernel reads from the weights.
+    align: usize,
+}
+
+impl Matvec {
+    /// A kernel with no prelude that reads the weights byte by byte.
+    const fn new(format: Format, source: &'static str, name: &'static str) -> Matvec {
+        Matvec {
+            format,
+            prelude: "",
+            source,
+            name,
+            align: 1,
+        }
+    }
+
+    const fn prelude(self, prelude: &'static str) -> Matvec {
+        Matvec { prelude, ..self }
+    }
+
+    const fn align(self, align: usize) -> Matvec {
+        Matvec { align, ..self }
+    }
+}
+
+/// The matvec kernel for each weight format that has one.
+#[rustfmt::skip]
+const MATVEC: &[Matvec] = &[
+    Matvec::new(Format::Q8_0, include_str!("../kernels/gpu/q8_0.metal"), "matvec_q8_0"),
+    Matvec::new(Format::F16, include_str!("../kernels/gpu/f16.metal"), "matvec_f16").align(2),
     // MATVEC-KERNELS: one line per format, added with its shader.
+    Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4),
+    Matvec::new(Format::Mxfp4, include_str!("../kernels/gpu/mxfp4.metal"), "matvec_mxfp4").prelude(FP4),
+    Matvec::new(Format::Iq1S, include_str!("../kernels/gpu/iq1_s.metal"), "matvec_iq1_s").prelude(include_str!("../kernels/gpu/iq1_s_grid.metal")).align(2),
+    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2),
+    Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2),
 ];
+
+/// The E2M1 decode MXFP4 and NVFP4 share.
+const FP4: &str = include_str!("../kernels/gpu/fp4.metal");
 
 /// Kernels that are not a matvec: source and name.
 const OTHER: &[(&str, &str)] = &[
@@ -168,7 +204,8 @@ unsafe impl Sync for Gpu {}
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    matvec: HashMap<Format, Pipeline>,
+    /// Each format's pipeline and the alignment its weights need.
+    matvec: HashMap<Format, (Pipeline, usize)>,
     other: HashMap<&'static str, Pipeline>,
 }
 
@@ -202,15 +239,16 @@ impl Gpu {
                 .newCommandQueue()
                 .ok_or_else(|| failed("open", "no command queue"))?;
             let mut matvec = HashMap::new();
-            for &(format, source, function) in MATVEC {
-                let pipeline = compile(&device, source, function)?;
+            for kernel in MATVEC {
+                let source = format!("{}\n{}", kernel.prelude, kernel.source);
+                let pipeline = compile(&device, &source, kernel.name)?;
                 if pipeline.threadExecutionWidth() != LANES {
                     return Err(failed(
-                        function,
+                        kernel.name,
                         "this device's SIMD groups are not 32 wide",
                     ));
                 }
-                matvec.insert(format, pipeline);
+                matvec.insert(kernel.format, (pipeline, kernel.align));
             }
             let mut other = HashMap::new();
             for &(source, function) in OTHER {
@@ -352,7 +390,7 @@ impl Batch<'_> {
         y: (&Floats, usize),
     ) -> Result<()> {
         let what = format.name();
-        let Some(pipeline) = self.gpu.matvec.get(&format) else {
+        let Some((pipeline, align)) = self.gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a Metal kernel for this weight format",
             ));
@@ -363,6 +401,12 @@ impl Batch<'_> {
         let need = rows * format.row_bytes(cols);
         if at + need > weights.len || x.1 + cols > x.0.len || y.1 + rows > y.0.len {
             return Err(failed(what, "a buffer is too short for this product"));
+        }
+        if !(weights.skip + at).is_multiple_of(*align) {
+            return Err(failed(
+                what,
+                format!("weights must start on a multiple of {align} bytes"),
+            ));
         }
         if rows == 0 {
             return Ok(());
@@ -527,9 +571,45 @@ mod tests {
             .collect()
     }
 
+    /// Every row of `got` against the processor's decoder for `matrix`
+    /// (`rows` rows of `cols`) times `input`, times `scale`: within 1e-5 of
+    /// the row's sum of |w x|. The largest error seen, over that sum.
+    pub(crate) fn compare(
+        format: Format,
+        matrix: &[u8],
+        cols: usize,
+        input: &[f32],
+        scale: f32,
+        got: &[f32],
+    ) -> f64 {
+        let mut worst = 0.0f64;
+        let mut decoded = vec![0.0f32; cols];
+        for (row, &got) in got.iter().enumerate() {
+            let want = f64::from(scale) * quant::dot_row_f64(format, matrix, cols, row, input);
+            quant::dequantize_row(format, matrix, cols, row, &mut decoded);
+            let size = f64::from(scale.abs())
+                * decoded
+                    .iter()
+                    .zip(input)
+                    .map(|(w, x)| f64::from((w * x).abs()))
+                    .sum::<f64>();
+            let error = (f64::from(got) - want).abs();
+            assert!(
+                error <= 1e-5 * size.max(1e-30),
+                "{}, row {row}: got {got}, want {want}",
+                format.name()
+            );
+            if size > 0.0 {
+                worst = worst.max(error / size);
+            }
+        }
+        worst
+    }
+
     /// One format's kernel against the processor's decoder, on generated
-    /// blocks: every row of a matrix, at an offset into the weights.
-    pub(crate) fn check(format: Format, rows: usize, cols: usize, weights: &[u8]) {
+    /// blocks: every row of a matrix, at an offset into the weights. The
+    /// largest relative error seen.
+    pub(crate) fn check(format: Format, rows: usize, cols: usize, weights: &[u8]) -> f64 {
         let gpu = Gpu::new().expect("this Mac has a Metal device");
         let row_bytes = format.row_bytes(cols);
         assert_eq!(weights.len(), (rows + 1) * row_bytes);
@@ -539,7 +619,7 @@ mod tests {
             .map(|c| ((c * 37 % 101) as f32 - 50.0) / 64.0)
             .collect();
         x.get_mut()[3..].copy_from_slice(&input);
-        let mut y = gpu.floats(rows + 2).unwrap();
+        let mut y = gpu.floats(rows + 3).unwrap();
         y.get_mut().fill(f32::NAN);
         let mut batch = gpu.batch().unwrap();
         // Skip one row of weights, three inputs and two outputs.
@@ -547,26 +627,20 @@ mod tests {
             .matvec(format, &w, row_bytes, rows, cols, 0.5, (&x, 3), (&y, 2))
             .unwrap();
         batch.run().unwrap();
-        let matrix = &weights[row_bytes..];
-        for row in 0..rows {
-            let want = 0.5 * quant::dot_row_f64(format, matrix, cols, row, &input);
-            let mut size = 0.0f64;
-            let mut decoded = vec![0.0f32; cols];
-            quant::dequantize_row(format, matrix, cols, row, &mut decoded);
-            for (w, x) in decoded.iter().zip(&input) {
-                size += f64::from((w * x).abs());
-            }
-            let got = f64::from(y.get()[2 + row]);
-            assert!(
-                (got - want).abs() <= 1e-5 * size.max(1e-30),
-                "{}, row {row}: got {got}, want {want}",
-                format.name()
-            );
-        }
+        let worst = compare(
+            format,
+            &weights[row_bytes..],
+            cols,
+            &input,
+            0.5,
+            &y.get()[2..2 + rows],
+        );
         assert!(
             y.get()[0].is_nan() && y.get()[1].is_nan(),
             "wrote before its output"
         );
+        assert!(y.get()[rows + 2].is_nan(), "wrote after its output");
+        worst
     }
 
     #[test]
@@ -624,6 +698,243 @@ mod tests {
             assert!(
                 (got - want).abs() <= 1e-4 * want.abs().max(1.0),
                 "{i}: got {got}, want {want}"
+            );
+        }
+    }
+
+    /// Generated blocks of `format`, `rows + 1` rows of `cols`, made valid:
+    /// every half scale a finite half of either sign, and every MXFP4
+    /// scale a normal power of two. NVFP4 scales may be any byte; the
+    /// first block of the second row, where `check` starts, gets the ones
+    /// ggml decodes oddly.
+    pub(crate) fn blocks(format: Format, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
+        let mut weights = noise((rows + 1) * format.row_bytes(cols), seed);
+        for block in weights.chunks_exact_mut(format.block_bytes()) {
+            match format {
+                Format::Nvfp4 => {}
+                // 2^-28 to 2^27.
+                Format::Mxfp4 => block[0] = 100 + block[0] % 56,
+                _ => block[1] = 0x20 | (block[1] & 0x8f),
+            }
+        }
+        if format == Format::Nvfp4 {
+            // The first block the kernel reads: `check` skips one row.
+            let at = format.row_bytes(cols);
+            weights[at..at + 4].copy_from_slice(&[0x00, 0x7f, 0xff, 0xb8]);
+        }
+        weights
+    }
+
+    /// The model's shape for each format: 2304 columns for the gate and up
+    /// experts, 1152 for the down experts.
+    pub(crate) fn model_cols(format: Format) -> usize {
+        match format {
+            Format::Q2_0 | Format::Nvfp4 | Format::Mxfp4 => 1152,
+            _ => 2304,
+        }
+    }
+
+    /// The formats of the expert tensors.
+    pub(crate) const EXPERT_FORMATS: [Format; 7] = [
+        Format::Q2_0,
+        Format::Nvfp4,
+        Format::Mxfp4,
+        Format::Iq1S,
+        Format::Iq2Xxs,
+        Format::Iq2Xs,
+        Format::Iq2S,
+    ];
+
+    fn generated(format: Format) {
+        let cols = model_cols(format);
+        let mut worst = 0.0f64;
+        // A whole expert, and a few odd rows.
+        for (rows, seed) in [(2304, 11), (37, 5)] {
+            worst = worst.max(check(format, rows, cols, &blocks(format, rows, cols, seed)));
+        }
+        println!(
+            "{}: generated blocks, largest relative error {worst:.2e}",
+            format.name()
+        );
+    }
+
+    #[test]
+    fn q2_0_matches_the_decoder() {
+        generated(Format::Q2_0);
+    }
+
+    #[test]
+    fn nvfp4_matches_the_decoder() {
+        generated(Format::Nvfp4);
+    }
+
+    #[test]
+    fn mxfp4_matches_the_decoder() {
+        generated(Format::Mxfp4);
+    }
+
+    #[test]
+    fn iq1_s_matches_the_decoder() {
+        generated(Format::Iq1S);
+    }
+
+    #[test]
+    fn iq2_xxs_matches_the_decoder() {
+        generated(Format::Iq2Xxs);
+    }
+
+    #[test]
+    fn iq2_xs_matches_the_decoder() {
+        generated(Format::Iq2Xs);
+    }
+
+    #[test]
+    fn iq2_s_matches_the_decoder() {
+        generated(Format::Iq2S);
+    }
+
+    #[test]
+    fn every_expert_format_has_a_kernel() {
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        for format in EXPERT_FORMATS {
+            assert!(gpu.has(format), "{}", format.name());
+        }
+    }
+
+    #[test]
+    fn misaligned_weights_are_refused() {
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        let w = gpu.weights_from(&blocks(Format::Nvfp4, 1, 64, 3)).unwrap();
+        let x = gpu.floats(64).unwrap();
+        let y = gpu.floats(1).unwrap();
+        let mut batch = gpu.batch().unwrap();
+        assert!(
+            batch
+                .matvec(Format::Nvfp4, &w, 2, 1, 64, 1.0, (&x, 0), (&y, 0))
+                .is_err()
+        );
+        batch.run().unwrap();
+    }
+
+    /// The entries of a generated `constant uint2 name[] = { ... };`, each
+    /// pair of words put back together, low word first.
+    fn metal_table(source: &str) -> Vec<u64> {
+        let body = &source[source.find("= {").unwrap() + 3..source.rfind("};").unwrap()];
+        let words: Vec<u64> = body
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|v| !v.is_empty())
+            .map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap())
+            .collect();
+        words
+            .chunks_exact(2)
+            .map(|pair| pair[0] | pair[1] << 32)
+            .collect()
+    }
+
+    /// The generated tables hold what quant::tables does.
+    #[test]
+    fn the_kernel_tables_are_ggml_s() {
+        use quant::tables;
+        for (source, want) in [
+            (
+                include_str!("../kernels/gpu/iq2_xxs_grid.metal"),
+                &tables::IQ2XXS_GRID[..],
+            ),
+            (
+                include_str!("../kernels/gpu/iq2_xs_grid.metal"),
+                &tables::IQ2XS_GRID[..],
+            ),
+            (
+                include_str!("../kernels/gpu/iq2_s_grid.metal"),
+                &tables::IQ2S_GRID[..],
+            ),
+            (
+                include_str!("../kernels/gpu/iq1_s_grid.metal"),
+                &tables::IQ1S_GRID[..],
+            ),
+        ] {
+            assert_eq!(metal_table(source), want);
+        }
+    }
+
+    /// Each expert format on real weights from the model at LLISP_MODEL:
+    /// two experts of the first tensor in that format.
+    #[test]
+    fn real_expert_weights_match_the_decoder() {
+        let Some(path) = std::env::var_os("LLISP_MODEL") else {
+            println!("skipped: set LLISP_MODEL to a model file to run");
+            return;
+        };
+        let file = crate::gguf::Gguf::open(&path).unwrap();
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        for format in EXPERT_FORMATS {
+            let tensor = file
+                .tensors
+                .iter()
+                .find(|t| {
+                    Format::from_ggml(t.kind.number) == Some(format)
+                        && t.dims.len() == 3
+                        && (t.name.ends_with("ffn_gate_up_exps.weight")
+                            || t.name.ends_with("ffn_down_exps.weight"))
+                })
+                .unwrap_or_else(|| panic!("no expert tensor is {}", format.name()));
+            let (cols, rows, experts) = (
+                tensor.dims[0] as usize,
+                tensor.dims[1] as usize,
+                tensor.dims[2] as usize,
+            );
+            let bytes = format.expert_bytes(cols, rows);
+            let chosen = [0, experts - 1];
+            let mut weights = vec![0u8; chosen.len() * bytes];
+            for (slot, &expert) in chosen.iter().enumerate() {
+                file.read_at(
+                    tensor,
+                    (expert * bytes) as u64,
+                    &mut weights[slot * bytes..][..bytes],
+                )
+                .unwrap();
+            }
+            let w = gpu.weights_from(&weights).unwrap();
+            // Full 24-bit fractions, so that no sum is exact by accident.
+            let input: Vec<f32> = noise(3 * cols, 99)
+                .chunks_exact(3)
+                .map(|b| (u32::from_le_bytes([b[0], b[1], b[2], 0]) as f32 - 8388607.5) / 8388608.0)
+                .collect();
+            let mut x = gpu.floats(cols).unwrap();
+            x.set(&input);
+            let y = gpu.floats(chosen.len() * rows).unwrap();
+            let mut batch = gpu.batch().unwrap();
+            for slot in 0..chosen.len() {
+                batch
+                    .matvec(
+                        format,
+                        &w,
+                        slot * bytes,
+                        rows,
+                        cols,
+                        1.0,
+                        (&x, 0),
+                        (&y, slot * rows),
+                    )
+                    .unwrap();
+            }
+            batch.run().unwrap();
+            let mut worst = 0.0f64;
+            for slot in 0..chosen.len() {
+                let matrix = &weights[slot * bytes..][..bytes];
+                worst = worst.max(compare(
+                    format,
+                    matrix,
+                    cols,
+                    &input,
+                    1.0,
+                    &y.get()[slot * rows..][..rows],
+                ));
+            }
+            println!(
+                "{}: {} experts {chosen:?}, largest relative error {worst:.2e}",
+                format.name(),
+                tensor.name
             );
         }
     }

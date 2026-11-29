@@ -1,0 +1,38 @@
+// MXFP4: blocks of 32 weights in 17 bytes, `uchar e; uchar qs[16]`, byte
+// j's low nibble weight j and its high nibble weight j + 16. A weight is
+// kvalues_fp4[code] * 2^(e - 128). Needs fp4.metal.
+//
+// Four lanes share a block, lane k of them bytes 4k to 4k + 3, so the 32
+// lanes cover eight blocks per step. Blocks are 17 bytes, so the bytes are
+// read one by one. After ggml's kernel_mul_mv_mxfp4_f32 (ggml-metal, MIT).
+
+// Half of what an E8M0 byte stands for, 2^(e - 128), as ggml has it: bytes
+// 0 and 1 are f32 subnormals, which the device may flush to zero.
+static inline float e8m0_half(uint e) {
+    return as_type<float>(e < 2u ? 0x00200000u << e : (e - 1u) << 23);
+}
+
+kernel void matvec_mxfp4(device const uchar *w [[buffer(0)]],
+                         device const float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant MatvecParams &p [[buffer(3)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = group.x;
+    const uint blocks = p.cols / 32;
+    const uint row_bytes = blocks * 17;
+    const uint k = lane % 4;
+    device const uchar *r = w + ulong(row) * row_bytes;
+    float sum = 0.0f;
+    for (uint b = lane / 4; b < blocks; b += 8) {
+        device const float *xb = x + 32 * b + 4 * k;
+        const float4 lo = float4(*(device const packed_float4 *)xb);
+        const float4 hi = float4(*(device const packed_float4 *)(xb + 16));
+        device const uchar *block = r + b * 17;
+        device const uchar *qs = block + 1 + 4 * k;
+        const uint q = uint(qs[0]) | (uint(qs[1]) << 8) | (uint(qs[2]) << 16) | (uint(qs[3]) << 24);
+        const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
+        sum += e8m0_half(block[0]) * (part * E2M1_UNSCALE);
+    }
+    write_row(y, p, row, sum, lane);
+}
