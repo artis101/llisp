@@ -100,6 +100,8 @@ pub(crate) struct DevState {
     hist: Floats,
     /// Attention's scratch: a float per head and cached position.
     scores: Floats,
+    /// The output head's scores for the last position, when asked for.
+    logits: Floats,
     /// Keys per slot, `kv` halves per position, a position after the
     /// other; and values, as many, a value after the other: each of the
     /// `kv` has a row of `capacity` halves, one per position, so that
@@ -217,6 +219,7 @@ impl Graph {
                 .gpu
                 .floats(hp.slots() * hp.conv_channels() * (hp.n_conv - 1))?,
             scores: accel.gpu.floats(FIRST_CAPACITY * hp.n_head)?,
+            logits: accel.gpu.floats(hp.vocab)?,
             k: caches()?,
             v: caches()?,
             capacity: FIRST_CAPACITY,
@@ -288,7 +291,7 @@ impl DevState {
         if count * self.step > self.m.len() {
             self.m = accel.gpu.floats(count * self.step)?;
         }
-        let scores = count * heads * (pos + count);
+        let scores = count * heads * (pos + count + 16);
         if scores > self.scores.len() {
             self.scores = accel.gpu.floats(scores.next_power_of_two())?;
         }
@@ -512,6 +515,8 @@ impl<'a> Encoder<'a> {
             x_step: self.step,
             y_step: self.step,
             tiled: self.tiles(format),
+            row_stride: 0,
+            fan: (1, 0),
             chosen: None,
         }
     }
@@ -828,21 +833,29 @@ impl<'a> Encoder<'a> {
             &params,
             Grid::Threads(kv),
         );
-        // The longest view in the batch is its last position's.
+        // The scratch has a float for each cached position from `base`
+        // on: where the batch's first position starts to see, moved back
+        // to a multiple of sixteen, as far as its last position, and on
+        // to a multiple of sixteen, which is what the tiles take.
         let last = self.pos + self.count - 1;
-        let span = if layer.full {
-            last + 1
+        let first = if layer.full {
+            0
         } else {
-            (last + 1).min(hp.window)
+            (self.pos + 1).saturating_sub(hp.window)
         };
+        let base = first / 16 * 16;
+        let span = (last + 1 - base).next_multiple_of(16);
         let window = if layer.full { NONE } else { hp.window as u32 };
+        let share = hp.n_head / hp.n_head_kv;
+        let kq_scale = 1.0 / (d as f32).sqrt();
+        let tiled = self.tiles(Format::F16);
         let attended = self.alloc(hp.q_width());
         let params = [
             d as u32,
             hp.n_rel as u32,
             hp.extent as u32,
             kv as u32,
-            (hp.n_head / hp.n_head_kv) as u32,
+            share as u32,
             hp.n_head as u32,
             self.pos as u32,
             window,
@@ -852,11 +865,42 @@ impl<'a> Encoder<'a> {
             gate,
             consts.rel_bias,
             attended,
-            words(1.0 / (d as f32).sqrt()),
+            words(kq_scale),
             span as u32,
             self.capacity as u32,
+            base as u32,
+            u32::from(!tiled),
         ];
         let scores = self.scores;
+        // A cached head's keys are a matrix inside the cache, a row a
+        // position; the heads that share it are its inputs.
+        let count = self.count;
+        let fanned = move |x_step, y_step, row_stride, fan| Shape {
+            batch: count,
+            x_step,
+            y_step,
+            tiled: true,
+            row_stride,
+            fan,
+            chosen: None,
+        };
+        if tiled {
+            let shape = fanned(self.step, hp.n_head * span, kv * 2, (share, d));
+            for head in 0..hp.n_head_kv {
+                self.batch
+                    .products(
+                        Format::F16,
+                        (keys, (base * kv + head * d) * 2),
+                        span,
+                        d,
+                        kq_scale,
+                        (self.m, q as usize + head * share * d),
+                        (scores, head * share * span),
+                        &shape,
+                    )
+                    .expect("queries with the cached keys");
+            }
+        }
         let per_position = Grid::Plane {
             width: span,
             height: hp.n_head,
@@ -872,13 +916,44 @@ impl<'a> Encoder<'a> {
             threads: 256,
         };
         self.run("attend_weights", [Some(scores), None], &params, per_head);
-        let per_value = Grid::Groups(d * hp.n_head);
-        self.run(
-            "attend_values",
-            [Some(values), Some(scores)],
-            &params,
-            per_value,
-        );
+        if tiled {
+            // A cached head's values are a matrix with a row a value and
+            // a column a position; the weights are its inputs.
+            let shape = fanned(
+                hp.n_head * span,
+                self.step,
+                self.capacity * 2,
+                (share, span),
+            );
+            for head in 0..hp.n_head_kv {
+                self.batch
+                    .products(
+                        Format::F16,
+                        (values, (head * d * self.capacity + base) * 2),
+                        d,
+                        span,
+                        1.0,
+                        (scores, head * share * span),
+                        (self.m, attended as usize + head * share * d),
+                        &shape,
+                    )
+                    .expect("weights with the cached values");
+            }
+            self.run(
+                "attend_gate",
+                [None, None],
+                &params,
+                Grid::Threads(hp.q_width()),
+            );
+        } else {
+            let per_value = Grid::Groups(d * hp.n_head);
+            self.run(
+                "attend_values",
+                [Some(values), Some(scores)],
+                &params,
+                per_value,
+            );
+        }
         let projected = self.large(&layer.wo, attended);
 
         // The first layer of a block starts a new residual stream, and
@@ -919,7 +994,9 @@ impl Model {
     /// A batch of positions on the device, the first at `pos`.
     /// `embeddings` is what enters, `n_embd` floats for each: a token's
     /// normalized embedding or an image's. Returns the last position's
-    /// final hidden state.
+    /// final hidden state and, when `logits` asks, its next-token scores,
+    /// computed in the same run.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_on_device(
         &self,
         graph: &Graph,
@@ -927,8 +1004,9 @@ impl Model {
         state: &mut DevState,
         pos: usize,
         embeddings: &[f32],
+        logits: bool,
         trace: &mut Option<super::Trace>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let hp = &self.hp;
         let e = hp.n_embd;
         let count = embeddings.len() / e;
@@ -1015,7 +1093,30 @@ impl Model {
         );
         encoder.probe("result_norm", -1, hidden, e);
 
-        let Encoder { batch, probes, .. } = encoder;
+        let Encoder {
+            mut batch, probes, ..
+        } = encoder;
+        let head = self.output.dev.as_ref().filter(|_| logits);
+        if let Some(head) = head {
+            let last = (count - 1) * step + hidden as usize;
+            let (rows, cols) = (self.output.rows, self.output.cols);
+            batch.matvec(
+                head.format,
+                &head.weights,
+                0,
+                rows,
+                cols,
+                1.0,
+                (&state.m, last),
+                (&state.logits, 0),
+            )?;
+            if hp.softcap != 0.0 {
+                let params = [rows as u32, words(hp.softcap)];
+                let scores = [Some(&state.logits), None];
+                let all = Grid::Threads(rows);
+                batch.graph("softcap", &state.m, &graph.c, scores, &params, all, (1, 0));
+            }
+        }
         batch.run()?;
         let m = state.m.get();
         if let (Some(trace), Some(probes)) = (trace, probes) {
@@ -1024,6 +1125,7 @@ impl Model {
             }
         }
         let at = (count - 1) * step + hidden as usize;
-        Ok(m[at..at + e].to_vec())
+        let logits = head.map(|_| state.logits.get()[..self.output.rows].to_vec());
+        Ok((m[at..at + e].to_vec(), logits))
     }
 }

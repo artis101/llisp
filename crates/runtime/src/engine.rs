@@ -568,6 +568,7 @@ impl Engine for EdgeRuntime {
             ..SamplerParams::default()
         });
         let mut spent = [Duration::ZERO; 3];
+        let mut scores: Option<Vec<f32>> = None;
         let parsed = {
             let mut parser = Parser::new(&loaded.tokenizer, starts_in).map_err(backend)?;
             while (generated.len() as u32) < budget {
@@ -576,7 +577,11 @@ impl Engine for EdgeRuntime {
                     .hidden
                     .as_ref()
                     .ok_or_else(|| backend("no position has been evaluated"))?;
-                let logits = loaded.model.logits(hidden);
+                // A position evaluated here left its scores with it.
+                let logits = match scores.take() {
+                    Some(scores) => scores,
+                    None => loaded.model.logits(hidden),
+                };
                 spent[0] += started.elapsed();
                 let started = Instant::now();
                 let bound = constraint
@@ -606,7 +611,10 @@ impl Engine for EdgeRuntime {
                 }
                 let started = Instant::now();
                 // The parser borrows the tokenizer, not the state.
-                let hidden = loaded.model.step(&mut loaded.state, Input::Token(id), None);
+                let (hidden, next) = loaded
+                    .model
+                    .step_scored(&mut loaded.state, Input::Token(id));
+                scores = Some(next);
                 loaded.hidden = Some(hidden);
                 loaded.seq.push(Item::Token(id));
                 spent[2] += started.elapsed();

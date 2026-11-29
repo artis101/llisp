@@ -154,6 +154,8 @@ const GRAPH: &[&str] = &[
     "attend_scores",
     "attend_weights",
     "attend_values",
+    "attend_gate",
+    "softcap",
     "topk",
     "bucket",
     "situ_at",
@@ -236,6 +238,14 @@ pub struct Shape<'a> {
     /// many positions, and not the matvec kernels' last bits. The format
     /// must be one [`Gpu::tiles`] has.
     pub tiled: bool,
+    /// Bytes from one row of the weights to the next, when that is more
+    /// than a row's own bytes: a matrix that lies inside a wider one. 0
+    /// for rows one after another. Tiled products only.
+    pub row_stride: usize,
+    /// For a plain matrix: how many inputs each position has, and the
+    /// floats from one of them to the next. Each gives `rows` outputs,
+    /// one's after the other's. (1, 0) for one input a position.
+    pub fan: (usize, usize),
     /// The experts each position chose, when the weights are experts.
     pub chosen: Option<Chosen<'a>>,
 }
@@ -265,6 +275,8 @@ impl Shape<'_> {
         x_step: 0,
         y_step: 0,
         tiled: false,
+        row_stride: 0,
+        fan: (1, 0),
         chosen: None,
     };
 }
@@ -677,8 +689,22 @@ impl Batch<'_> {
                 c.experts.max(1),
                 c.table.2,
             ),
-            None if shape.tiled => (1, 0, 0, 1, batch.div_ceil(TILE_PAIRS)),
-            None => (1, 0, 0, 1, 1),
+            None => {
+                let (used, x_stride) = shape.fan;
+                let jobs = if shape.tiled {
+                    (batch * used).div_ceil(TILE_PAIRS)
+                } else {
+                    1
+                };
+                (used, x_stride, 0, 1, jobs)
+            }
+        };
+        if shape.row_stride != 0 && !shape.tiled {
+            return Err(failed(what, "rows apart need the kernel for batches"));
+        }
+        let row_bytes = match shape.row_stride {
+            0 => format.row_bytes(cols),
+            stride => stride,
         };
         let built = if self.half {
             &gpu.matmat_half
@@ -699,7 +725,7 @@ impl Batch<'_> {
         }
         // With experts, every one of them must lie inside the weights;
         // which ones are read is only known on the device.
-        let need = rows * format.row_bytes(cols);
+        let need = (rows - 1) * row_bytes + format.row_bytes(cols);
         let last_x = x.1 + (batch - 1) * shape.x_step + (used - 1) * x_stride + cols;
         let last_y = y.1 + (batch - 1) * shape.y_step + used * rows;
         let table_fits = shape.chosen.as_ref().is_none_or(|c| {
@@ -726,11 +752,12 @@ impl Batch<'_> {
             x_stride: x_stride as u32,
             expert_bytes: expert_bytes as u32,
             jobs: shape.chosen.as_ref().map_or(u32::MAX, |c| c.table.1 as u32),
-            batch: batch as u32,
+            // Without a job table the kernels count inputs, not positions.
+            batch: (batch * if shape.chosen.is_some() { 1 } else { used }) as u32,
             used: used as u32,
             x_step: shape.x_step as u32,
             y_step: shape.y_step as u32,
-            row_bytes: format.row_bytes(cols) as u32,
+            row_bytes: row_bytes as u32,
         };
         let (ids, scales) = match &shape.chosen {
             Some(c) => (c.table.0, c.scales),
@@ -1116,6 +1143,8 @@ mod tests {
             x_step,
             y_step,
             tiled: true,
+            row_stride: 0,
+            fan: (1, 0),
             chosen: None,
         };
         let mut run = gpu.batch().unwrap();
@@ -1174,6 +1203,8 @@ mod tests {
             x_step,
             y_step,
             tiled: true,
+            row_stride: 0,
+            fan: (1, 0),
             chosen: Some(Chosen {
                 used,
                 x_stride: cols,
@@ -1203,6 +1234,64 @@ mod tests {
         worst
     }
 
+    /// A matrix that lies inside a wider one, with several inputs to a
+    /// position, as attention uses the kernel for batches: against the
+    /// decoder on the same rows laid one after another.
+    #[test]
+    fn a_matrix_inside_a_wider_one_matches_the_decoder() {
+        let gpu = Gpu::new().expect("this Mac has a Metal device");
+        let format = Format::F16;
+        let (rows, cols, stride, skip) = (50, 128, 1024, 256);
+        let (batch, used) = (13, 3);
+        let plain = any_weights(format, rows, cols, 31);
+        // Each row at `skip` halves into a row of `stride`, among others.
+        let mut wide = any_weights(format, rows, stride, 5);
+        for (to, from) in wide
+            .chunks_exact_mut(stride * 2)
+            .zip(plain.chunks_exact(cols * 2))
+        {
+            to[skip * 2..(skip + cols) * 2].copy_from_slice(from);
+        }
+        let w = gpu.weights_from(&wide).unwrap();
+        let (x_step, y_step) = (used * cols + 7, used * rows + 5);
+        let input = inputs(batch * x_step, 3);
+        let mut x = gpu.floats(batch * x_step).unwrap();
+        x.set(&input);
+        let mut y = gpu.floats(batch * y_step).unwrap();
+        y.get_mut().fill(f32::NAN);
+        let shape = Shape {
+            batch,
+            x_step,
+            y_step,
+            tiled: true,
+            row_stride: stride * 2,
+            fan: (used, cols),
+            chosen: None,
+        };
+        let mut run = gpu.batch().unwrap();
+        run.products(
+            format,
+            (&w, skip * 2),
+            rows,
+            cols,
+            0.5,
+            (&x, 0),
+            (&y, 0),
+            &shape,
+        )
+        .unwrap();
+        run.run().unwrap();
+        for b in 0..batch {
+            for slot in 0..used {
+                let got = &y.get()[b * y_step + slot * rows..][..rows];
+                let input = &input[b * x_step + slot * cols..][..cols];
+                compare(format, &plain, cols, input, 0.5, got);
+            }
+            let after = &y.get()[b * y_step + used * rows..][..5];
+            assert!(after.iter().all(|v| v.is_nan()), "wrote past its output");
+        }
+    }
+
     /// In half precision a tiled product keeps about three digits: against
     /// the same product in single precision, for every format.
     #[test]
@@ -1230,6 +1319,8 @@ mod tests {
                 x_step: cols,
                 y_step: rows,
                 tiled: true,
+                row_stride: 0,
+                fan: (1, 0),
                 chosen: None,
             };
             let outputs: Vec<Vec<f32>> = [false, true]

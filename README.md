@@ -177,8 +177,8 @@ Each of these is a type or a test, not a convention.
   (`inkling2_loop`) and nothing else. A whole position is one batch on the
   GPU; the processor path is kept as the definition it is checked against.
   Every weight is read in the format the file stores it in. A prompt's
-  positions go through the graph up to 512 at a time: about 160 a second
-  on an M4 at short context and about 115 at 4,000 positions, in single
+  positions go through the graph up to 512 at a time: about 175 a second
+  on an M4 at short context and about 160 at 4,000 positions, in single
   precision, where llama.cpp reaches about 90 in half precision. With
   `LLISP_HALF` set the batches' products are multiplied in half precision
   too, good to three digits each. Generation is one position at a time,

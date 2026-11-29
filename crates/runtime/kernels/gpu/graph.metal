@@ -356,8 +356,15 @@ kernel void store_kv(device const float *m [[buffer(0)]],
 // The whole batch's keys and values are in the cache before any of it
 // attends, and each position sees the cache up to itself: from `window`
 // positions back on a windowed layer, from the start on a full one. Each
-// position has its own `heads * span` floats of the scratch buffer, `span`
-// being the longest view in the batch.
+// position has its own `heads * span` floats of the scratch buffer, a
+// float for each cached position from `base` on, which is at or before
+// the first position any of the batch sees; what a position does not see
+// is left as zero weights.
+//
+// For a batch, the two products in this, queries with keys and weights
+// with values, can be done a tile at a time by the kernel for batches
+// (mm.metal) and are then left out here: `dot` says whether the scores
+// are still to be computed, and `attend_gate` finishes the values.
 
 struct AttendParams {
     uint d;         // values per head
@@ -377,6 +384,8 @@ struct AttendParams {
     float kq_scale;
     uint span;
     uint cap;       // positions the caches have room for
+    uint base;      // the cached position the scratch starts at
+    uint dot;       // 0 when the scratch holds kq_scale * q . K already
 };
 
 // The first cached position in view of `pos`.
@@ -384,7 +393,7 @@ static inline uint oldest_of(uint pos, uint window) {
     return window != NONE && pos + 1 > window ? pos + 1 - window : 0;
 }
 
-// One thread per (position in view, head).
+// One thread per (cached position from `base`, head) and position.
 kernel void attend_scores(device const float *m [[buffer(0)]],
                           device const float *c [[buffer(1)]],
                           device const half *keys [[buffer(2)]],
@@ -393,22 +402,24 @@ kernel void attend_scores(device const float *m [[buffer(0)]],
                           constant Spread &sp [[buffer(5)]],
                           uint3 at [[thread_position_in_grid]]) {
     const uint pos = p.pos + at.z;
-    const uint oldest = oldest_of(pos, p.window);
-    const uint count = pos - oldest + 1;
+    const uint p0 = p.base + at.x;
     const uint h = at.y;
-    if (at.x >= count || h >= p.heads) {
+    if (p0 < oldest_of(pos, p.window) || p0 > pos || h >= p.heads) {
         return;
     }
     m += ulong(at.z) * sp.step;
-    const uint p0 = oldest + at.x;
-    device const float *q = m + p.q + h * p.d;
-    device const half *key = keys + ulong(p0) * p.kv + (h / p.share) * p.d;
-    float score = 0.0f;
-    for (uint i = 0; i < p.d; i += 4) {
-        score += dot(float4(*(device const packed_float4 *)(q + i)),
-                     float4(*(device const packed_half4 *)(key + i)));
+    device float *cell = scratch + (ulong(at.z) * p.heads + h) * p.span + at.x;
+    float score = *cell;
+    if (p.dot != 0) {
+        device const float *q = m + p.q + h * p.d;
+        device const half *key = keys + ulong(p0) * p.kv + (h / p.share) * p.d;
+        score = 0.0f;
+        for (uint i = 0; i < p.d; i += 4) {
+            score += dot(float4(*(device const packed_float4 *)(q + i)),
+                         float4(*(device const packed_half4 *)(key + i)));
+        }
+        score *= p.kq_scale;
     }
-    score *= p.kq_scale;
     const uint distance = pos - p0;
     if (distance < p.extent) {
         device const float *b = c + p.bias + distance * p.n_rel;
@@ -417,7 +428,7 @@ kernel void attend_scores(device const float *m [[buffer(0)]],
             score += b[i] * r[i];
         }
     }
-    scratch[(ulong(at.z) * p.heads + h) * p.span + at.x] = score - m[p.sinks + h];
+    *cell = score - m[p.sinks + h];
 }
 
 // One wide threadgroup per head and position: its scores become softmax
@@ -432,8 +443,10 @@ kernel void attend_weights(device float *scratch [[buffer(2)]],
     threadgroup float part[WIDE_GROUPS];
     const uint threads = uint(groups) * LANES;
     const uint pos = p.pos + group.z;
-    const uint count = pos - oldest_of(pos, p.window) + 1;
-    device float *row = scratch + (ulong(group.z) * p.heads + group.x) * p.span;
+    const uint oldest = oldest_of(pos, p.window);
+    const uint count = pos - oldest + 1;
+    device float *all = scratch + (ulong(group.z) * p.heads + group.x) * p.span;
+    device float *row = all + (oldest - p.base);
     float top = -INFINITY;
     for (uint i = tid; i < count; i += threads) {
         top = max(top, row[i]);
@@ -466,6 +479,12 @@ kernel void attend_weights(device float *scratch [[buffer(2)]],
     for (uint i = tid; i < count; i += threads) {
         row[i] = exp(row[i] - top) * inv;
     }
+    // What this position does not see weighs nothing.
+    for (uint i = tid; i < p.span; i += threads) {
+        if (i < oldest - p.base || i > pos - p.base) {
+            all[i] = 0.0f;
+        }
+    }
 }
 
 // One SIMD group per (value index, head) and position: lane l adds up
@@ -484,7 +503,7 @@ kernel void attend_values(device float *m [[buffer(0)]],
     const uint pos = p.pos + group.z;
     const uint oldest = oldest_of(pos, p.window);
     const uint count = pos - oldest + 1;
-    device const float *weight = scratch + (ulong(group.z) * p.heads + h) * p.span;
+    device const float *weight = scratch + (ulong(group.z) * p.heads + h) * p.span + (oldest - p.base);
     device const half *value = values + ulong((h / p.share) * p.d + i) * p.cap + oldest;
     float sum = 0.0f;
     for (uint at = lane; at < count; at += LANES) {
@@ -494,6 +513,37 @@ kernel void attend_values(device float *m [[buffer(0)]],
     if (lane == 0) {
         const float gate = m[p.gate + h * p.d + i];
         m[p.dst + h * p.d + i] = total * (1.0f / (1.0f + exp(-gate)));
+    }
+}
+
+// The averaged values, when the kernel for batches made them, times
+// sigmoid(gate). One thread per value and position.
+kernel void attend_gate(device float *m [[buffer(0)]],
+                        constant AttendParams &p [[buffer(4)]],
+                        constant Spread &sp [[buffer(5)]],
+                        uint3 at [[thread_position_in_grid]]) {
+    const uint i = at.x;
+    if (i >= p.heads * p.d) {
+        return;
+    }
+    POSITION(at.z)
+    m[p.dst + i] *= 1.0f / (1.0f + exp(-m[p.gate + i]));
+}
+
+// ---------------------------------------------------------------------
+// The output head's soft cap, in place: cap * tanh(x / cap). One thread
+// per value of buffer 2.
+
+struct CapParams {
+    uint n;
+    float cap;
+};
+
+kernel void softcap(device float *values [[buffer(2)]],
+                    constant CapParams &p [[buffer(4)]],
+                    uint3 at [[thread_position_in_grid]]) {
+    if (at.x < p.n) {
+        values[at.x] = tanh(values[at.x] * (1.0f / p.cap)) * p.cap;
     }
 }
 

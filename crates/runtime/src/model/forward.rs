@@ -797,8 +797,9 @@ impl Model {
                     rows.extend(self.enter(input, &mut None));
                 }
                 hidden = self
-                    .step_on_device(graph, accel, dev, state.pos, &rows, &mut None)
-                    .expect("the device runs the positions");
+                    .step_on_device(graph, accel, dev, state.pos, &rows, false, &mut None)
+                    .expect("the device runs the positions")
+                    .0;
                 state.pos += inputs.len();
             }
             dev.release(accel).expect("the device has memory");
@@ -836,17 +837,40 @@ impl Model {
 
     /// Evaluates one position and returns the final hidden state, from
     /// which [`Model::logits`] gives the next-token scores.
-    pub fn step(&self, state: &mut State, input: Input, mut trace: Option<Trace>) -> Vec<f32> {
+    pub fn step(&self, state: &mut State, input: Input, trace: Option<Trace>) -> Vec<f32> {
+        self.advance(state, input, false, trace).0
+    }
+
+    /// Evaluates one position and returns its final hidden state and the
+    /// next-token scores [`Model::logits`] would give for it. On the
+    /// device the scores come out of the same run as the position.
+    pub fn step_scored(&self, state: &mut State, input: Input) -> (Vec<f32>, Vec<f32>) {
+        let (hidden, scores) = self.advance(state, input, true, None);
+        let scores = scores.unwrap_or_else(|| self.logits(&hidden));
+        (hidden, scores)
+    }
+
+    /// One position; with `scored`, its next-token scores too where the
+    /// device computes them.
+    fn advance(
+        &self,
+        state: &mut State,
+        input: Input,
+        scored: bool,
+        mut trace: Option<Trace>,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        #[cfg(not(target_os = "macos"))]
+        let _ = scored;
         let hp = &self.hp;
         let trace = &mut trace;
         let mut cur = self.enter(&input, trace);
         #[cfg(target_os = "macos")]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
-            let hidden = self
-                .step_on_device(graph, accel, dev, state.pos, &cur, trace)
+            let out = self
+                .step_on_device(graph, accel, dev, state.pos, &cur, scored, trace)
                 .expect("the device runs the position");
             state.pos += 1;
-            return hidden;
+            return out;
         }
         let (start, end) = (hp.loop_start, hp.loop_end);
         let mut blocks: Vec<Vec<f32>> = Vec::new();
@@ -886,7 +910,7 @@ impl Model {
             trace("result_norm", -1, &hidden);
         }
         state.pos += 1;
-        hidden
+        (hidden, None)
     }
 
     /// Next-token scores from a final hidden state, one per vocabulary

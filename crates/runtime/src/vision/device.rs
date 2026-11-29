@@ -417,6 +417,8 @@ fn product(
         x_step: w.cols,
         y_step,
         tiled: true,
+        row_stride: 0,
+        fan: (1, 0),
         chosen: None,
     };
     let weights: (&dyn Bound, usize) = (&w.weights, 0);
@@ -689,6 +691,8 @@ impl Device {
                 x_step: e,
                 y_step: heads * n_pad,
                 tiled: true,
+                row_stride: 0,
+                fan: (1, 0),
                 chosen: Some(chosen(d, n_pad * d * floats)),
             };
             let scale = 1.0 / (d as f32).sqrt();
@@ -720,6 +724,8 @@ impl Device {
                 x_step: heads * n_pad,
                 y_step: e,
                 tiled: true,
+                row_stride: 0,
+                fan: (1, 0),
                 chosen: Some(chosen(n_pad, d * n_pad * floats)),
             };
             let values: (&dyn Bound, usize) = (m, at.vt * floats);
