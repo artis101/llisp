@@ -28,4 +28,4 @@ pub mod tokenizer;
 pub mod vision;
 
 pub use device::{Buffer, DeviceLayer, WeightFormat};
-pub use engine::{EdgeRuntime, Embedder};
+pub use engine::{EdgeRuntime, Embedder, Generation, GenerationStats};

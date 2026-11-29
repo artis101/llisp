@@ -21,7 +21,7 @@
 
 use llisp_engine::Result;
 
-use super::{Dense, Experts, Layer, Loop, Model, accel::Accel};
+use super::{Dense, Experts, Head, Layer, Loop, Model, accel::Accel};
 use crate::{
     gpu::{Batch, Chosen, Floats, Grid, Shape, TILE_PAIRS},
     quant::Format,
@@ -319,6 +319,8 @@ struct Encoder<'a> {
     scratch: u32,
     /// Whether this batch's products go a tile at a time where they can.
     tiled: bool,
+    /// The experts each position of the batch chooses.
+    used: usize,
     /// The batch's first position.
     pos: usize,
     /// Positions the caches have room for.
@@ -620,7 +622,7 @@ impl<'a> Encoder<'a> {
     fn experts(&mut self, layer: &Layer, consts: &LayerConsts, x: u32, slot: usize) -> u32 {
         let model = self.model;
         let hp = &model.hp;
-        let (e, n_ff, used) = (hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
+        let (e, n_ff, used) = (hp.n_embd, hp.n_ff_exp, self.used);
         let logits = self.small(consts.router, hp.n_expert, e, x);
         self.probe("ffn_moe_logits", slot as i32, logits, hp.n_expert);
         let ids = self.alloc(used);
@@ -707,7 +709,7 @@ impl<'a> Encoder<'a> {
         for (tiled, table) in [true, false].into_iter().zip(tables) {
             let shape = Shape {
                 chosen: Some(Chosen {
-                    used: hp.n_expert_used,
+                    used: self.used,
                     x_stride: x.1,
                     expert_bytes: experts.format.expert_bytes(experts.cols, experts.rows),
                     experts: hp.n_expert,
@@ -995,9 +997,11 @@ impl<'a> Encoder<'a> {
 impl Model {
     /// A batch of positions on the device, the first at `pos`.
     /// `embeddings` is what enters, `n_embd` floats for each: a token's
-    /// normalized embedding or an image's. Returns the last position's
-    /// final hidden state and, when `logits` asks, its next-token scores,
-    /// computed in the same run.
+    /// normalized embedding or an image's; each chooses `used` experts.
+    /// Returns the last position's final hidden state and the next-token
+    /// scores `head` asks for, computed in the same run. With `exact`, a
+    /// batch of any size adds up every sum as one position alone does
+    /// (see [`TILED_FROM`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_on_device(
         &self,
@@ -1006,7 +1010,9 @@ impl Model {
         state: &mut DevState,
         pos: usize,
         embeddings: &[f32],
-        logits: bool,
+        used: usize,
+        head: Head,
+        exact: bool,
         trace: &mut Option<super::Trace>,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let hp = &self.hp;
@@ -1014,6 +1020,7 @@ impl Model {
         let count = embeddings.len() / e;
         assert!(count >= 1 && embeddings.len() == count * e);
         assert!(trace.is_none() || count == 1, "a trace is of one position");
+        assert!((1..=hp.n_expert_used).contains(&used));
         state.reserve(accel, pos, count, hp.kv_width(), hp.n_head)?;
         let step = state.step;
         for (b, embedding) in embeddings.chunks_exact(e).enumerate() {
@@ -1036,7 +1043,8 @@ impl Model {
             kept: e as u32,
             kept_end: state.kept as u32,
             scratch: state.kept as u32,
-            tiled: count >= TILED_FROM && std::env::var_os("LLISP_EXACT").is_none(),
+            tiled: count >= TILED_FROM && !exact && std::env::var_os("LLISP_EXACT").is_none(),
+            used,
             pos,
             capacity: state.capacity,
             probes: trace.as_ref().map(|_| Vec::new()),
@@ -1098,24 +1106,36 @@ impl Model {
         let Encoder {
             mut batch, probes, ..
         } = encoder;
-        let head = self.output.dev.as_ref().filter(|_| logits);
-        if let Some(head) = head {
-            let last = (count - 1) * step + hidden as usize;
-            let (rows, cols) = (self.output.rows, self.output.cols);
-            batch.matvec(
-                head.format,
-                &head.weights,
-                0,
-                rows,
-                cols,
-                1.0,
-                (&state.m, last),
-                (&state.logits, 0),
-            )?;
-            if hp.softcap != 0.0 {
-                let params = [rows as u32, words(hp.softcap)];
+        let last = (count - 1) * step + hidden as usize;
+        let (rows, cols) = (self.output.rows, self.output.cols);
+        // How many scores the run leaves at the start of `state.logits`,
+        // and the rows to pick out of them when the head ran whole.
+        let mut scored: Option<(usize, Option<&[u32]>)> = None;
+        if let (Some(dev), false) = (self.output.dev.as_ref(), matches!(head, Head::Skip)) {
+            let x = (&state.m, last);
+            let picked = match head {
+                Head::Rows(ids)
+                    if head_rows(&mut batch, dev, rows, cols, ids, x, &state.logits) =>
+                {
+                    scored = Some((ids.len(), None));
+                    true
+                }
+                _ => false,
+            };
+            if !picked {
+                let whole = (&state.logits, 0);
+                batch.matvec(dev.format, &dev.weights, 0, rows, cols, 1.0, x, whole)?;
+                let gather = match head {
+                    Head::Rows(ids) => Some(ids),
+                    _ => None,
+                };
+                scored = Some((rows, gather));
+            }
+            let n = scored.map_or(0, |(n, _)| n);
+            if hp.softcap != 0.0 && n > 0 {
+                let params = [n as u32, words(hp.softcap)];
                 let scores = [Some(&state.logits), None];
-                let all = Grid::Threads(rows);
+                let all = Grid::Threads(n);
                 batch.graph("softcap", &state.m, &graph.c, scores, &params, all, (1, 0));
             }
         }
@@ -1126,8 +1146,71 @@ impl Model {
                 trace(name, slot, &m[at as usize..at as usize + len]);
             }
         }
-        let at = (count - 1) * step + hidden as usize;
-        let logits = head.map(|_| state.logits.get()[..self.output.rows].to_vec());
-        Ok((m[at..at + e].to_vec(), logits))
+        let logits = scored.map(|(n, gather)| {
+            let values = &state.logits.get()[..n];
+            match gather {
+                Some(ids) => ids.iter().map(|&id| values[id as usize]).collect(),
+                None => values.to_vec(),
+            }
+        });
+        Ok((m[last..last + e].to_vec(), logits))
     }
+}
+
+/// Encodes the output head's rows `ids` only, row `ids[i]`'s score into
+/// `y[i]`: the matvec kernel run on those rows, a dispatch for each run of
+/// consecutive ids. A row's threadgroup reads nothing but its own row and
+/// `x`, so each score is the one the whole head gives, bit for bit. False
+/// when the kernel refuses the rows (weights it cannot start at a row);
+/// what was encoded then is written over by the whole head after it.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn head_rows(
+    batch: &mut crate::gpu::Batch<'_>,
+    head: &super::accel::DevMatrix,
+    rows: usize,
+    cols: usize,
+    ids: &[u32],
+    x: (&Floats, usize),
+    y: &Floats,
+) -> bool {
+    if ids.is_empty() || ids.len() > y.len() || ids.iter().any(|&id| id as usize >= rows) {
+        return false;
+    }
+    let row_bytes = head.format.row_bytes(cols);
+    let mut at = 0;
+    while at < ids.len() {
+        let first = ids[at];
+        let mut run = 1;
+        while at + run < ids.len() && ids[at + run] == first + run as u32 {
+            run += 1;
+        }
+        let start = first as usize * row_bytes;
+        let out = (y, at);
+        if batch
+            .matvec(head.format, &head.weights, start, run, cols, 1.0, x, out)
+            .is_err()
+        {
+            return false;
+        }
+        at += run;
+    }
+    true
+}
+
+/// NotImplemented on CUDA: no gathered head there yet. The whole head runs
+/// and the rows are picked out of it on the processor, which gives the
+/// same numbers and saves nothing.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+fn head_rows(
+    _batch: &mut crate::gpu::Batch<'_>,
+    _head: &super::accel::DevMatrix,
+    _rows: usize,
+    _cols: usize,
+    _ids: &[u32],
+    _x: (&Floats, usize),
+    _y: &Floats,
+) -> bool {
+    false
 }

@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use super::{ALIGN, Embeddings, Result, VisionError, preprocess};
+use super::{ALIGN, Embeddings, MAX_TOKENS, Result, VisionError, preprocess_within};
 use crate::{
     gguf::{Gguf, TensorInfo},
     quant::{self, Format},
@@ -75,6 +75,9 @@ struct Block {
 pub struct Projector {
     pub hp: Hparams,
     weights: Held,
+    /// The most rows an image gives: [`MAX_TOKENS`], or fewer where
+    /// `LLISP_IMAGE_TOKENS` asks for it when the projector loads.
+    max_tokens: usize,
 }
 
 /// Where the projector's weights are, and so where it runs.
@@ -624,12 +627,14 @@ impl Projector {
     pub fn load(path: &Path) -> Result<Projector> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if std::env::var_os("LLISP_CPU").is_none() {
+            let max_tokens = super::max_tokens_from_env()?.unwrap_or(MAX_TOKENS);
             let gguf = Gguf::open(path)?;
             let hp = read_hparams(&gguf)?;
             if let Some(device) = super::device::Device::load(&Loader { gguf: &gguf }, &hp)? {
                 return Ok(Projector {
                     hp,
                     weights: Held::Device(device),
+                    max_tokens,
                 });
             }
         }
@@ -638,13 +643,20 @@ impl Projector {
 
     /// Loads the projector onto the processor, whatever devices there are.
     pub fn load_cpu(path: &Path) -> Result<Projector> {
+        let max_tokens = super::max_tokens_from_env()?.unwrap_or(MAX_TOKENS);
         let gguf = Gguf::open(path)?;
         let hp = read_hparams(&gguf)?;
         let host = Host::load(&Loader { gguf: &gguf }, &hp)?;
         Ok(Projector {
             hp,
             weights: Held::Host(host),
+            max_tokens,
         })
+    }
+
+    /// The most rows an image gives.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
     }
 
     /// Whether embedding runs on the device.
@@ -655,7 +667,7 @@ impl Projector {
     /// Embeds `width x height` RGB pixels (three bytes each, row after
     /// row): the rows the language model reads in the image's place.
     pub fn embed_rgb(&self, width: usize, height: usize, rgb8: &[u8]) -> Result<Embeddings> {
-        let (pw, ph, planes) = preprocess(width, height, rgb8)?;
+        let (pw, ph, planes) = preprocess_within(width, height, rgb8, self.max_tokens)?;
         self.embed_planes(pw, ph, &planes)
     }
 

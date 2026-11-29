@@ -12,7 +12,8 @@ use std::{
 };
 
 use super::{
-    Image, Projector, VisionError, decode_jpeg, embed_size, preprocess, resize, tokens_for,
+    Image, MAX_TOKENS, Projector, VisionError, decode_jpeg, embed_size, embed_size_within,
+    preprocess, resize, tokens_for, tokens_within,
     vit::{erf, gelu_erf},
 };
 
@@ -149,6 +150,19 @@ fn token_counts() {
     // Over the limit when aligned up, within it when rounded: resized to
     // the rounded size.
     assert_eq!(embed_size(2561, 2560), (2560, 2560));
+}
+
+#[test]
+fn token_counts_under_a_lower_limit() {
+    // A camera frame at a half and a quarter of its rows.
+    assert_eq!(embed_size_within(1280, 720, 288), (880, 480));
+    assert_eq!(tokens_within(1280, 720, 288), 264);
+    assert_eq!(embed_size_within(1280, 720, 144), (640, 360));
+    assert_eq!(tokens_within(1280, 720, 144), 144);
+    // Within the limit: as it is.
+    assert_eq!(embed_size_within(640, 480, 192), (640, 480));
+    assert_eq!(tokens_within(1280, 720, MAX_TOKENS), tokens_for(1280, 720));
+    assert_eq!(tokens_within(1280, 720, 1), 1);
 }
 
 #[test]

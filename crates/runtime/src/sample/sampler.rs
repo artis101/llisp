@@ -130,6 +130,17 @@ impl Sampler {
         }
         draw(&candidates, self.rng.unit())
     }
+
+    /// Steps past a position where the constraint allows exactly one
+    /// token, without the logits: [`Self::sample`] would pick that token
+    /// whatever they are, and above temperature 0 it draws one number to
+    /// do it, which this draws too, so the stream stays where `sample`
+    /// would leave it.
+    pub fn forced(&mut self) {
+        if self.params.temperature > 0.0 {
+            self.rng.unit();
+        }
+    }
 }
 
 /// The reference's greedy pick over `ids`: the first is the favourite and
@@ -380,6 +391,27 @@ mod tests {
             .collect();
         let share = |id| picks.iter().filter(|&&t| t == id).count() as f64 / picks.len() as f64;
         assert!((share(2) - 25.0 / 30.0).abs() < 0.02, "{}", share(2));
+    }
+
+    #[test]
+    fn a_forced_token_leaves_the_stream_where_sampling_it_would() {
+        let mut constraint = constraint("root ::= \"a\" \"b\" [cd]");
+        constraint.accept(0).unwrap();
+        assert_eq!(constraint.allowed().iter().collect::<Vec<_>>(), [1]);
+        let logits = [0.0, -3.0, 9.0, 1.0, 2.0, 4.0];
+        let free = [0.5, 1.0, 1.5, 0.2, 0.3, 0.1];
+        for temperature in [0.0, 0.7] {
+            let mut sampled = Sampler::new(params(temperature, 5));
+            let mut skipped = sampled.clone();
+            assert_eq!(sampled.sample(&logits, Some(&constraint)), Some(1));
+            skipped.forced();
+            let picks = |sampler: &mut Sampler| {
+                (0..64)
+                    .map(|_| sampler.sample(&free, None).unwrap())
+                    .collect::<Vec<u32>>()
+            };
+            assert_eq!(picks(&mut sampled), picks(&mut skipped));
+        }
     }
 
     #[test]

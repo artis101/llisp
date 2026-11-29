@@ -21,6 +21,11 @@
 //! An image of `W x H` (after padding) gives `(W / 40) * (H / 40)` rows of
 //! 2304 values, row-major over the merged grid.
 //!
+//! `LLISP_IMAGE_TOKENS=<n>` lowers the 4096 of step 2 to `n`: an image
+//! that would give more rows is shrunk the same way, to the largest size
+//! that gives at most `n`. Fewer rows are cheaper for the language model
+//! to read, and show it less of the image. Read when the projector loads.
+//!
 //! On a Mac with a Metal device the encoder runs there (`device.rs`), on
 //! the file's own weight bytes, one command buffer for the whole image.
 //! Elsewhere, or with `LLISP_CPU` set, it runs on the processor in f32
@@ -140,7 +145,12 @@ fn align(x: usize) -> usize {
 /// smaller one the reference resizes it to when it would give more than
 /// [`MAX_TOKENS`] rows (`calc_size_preserved_ratio`).
 pub fn embed_size(width: usize, height: usize) -> (usize, usize) {
-    let max_pixels = (MAX_TOKENS * ALIGN * ALIGN) as u64;
+    embed_size_within(width, height, MAX_TOKENS)
+}
+
+/// [`embed_size`] with another most rows than [`MAX_TOKENS`].
+pub fn embed_size_within(width: usize, height: usize, max_tokens: usize) -> (usize, usize) {
+    let max_pixels = (max_tokens.max(1) * ALIGN * ALIGN) as u64;
     if (align(width) as u64) * (align(height) as u64) <= max_pixels {
         return (width, height);
     }
@@ -159,14 +169,44 @@ pub fn embed_size(width: usize, height: usize) -> (usize, usize) {
 
 /// How many rows an image of this size gives.
 pub fn tokens_for(width: usize, height: usize) -> usize {
-    let (w, h) = embed_size(width, height);
+    tokens_within(width, height, MAX_TOKENS)
+}
+
+/// [`tokens_for`] with another most rows than [`MAX_TOKENS`].
+pub fn tokens_within(width: usize, height: usize, max_tokens: usize) -> usize {
+    let (w, h) = embed_size_within(width, height, max_tokens);
     (align(w) / ALIGN) * (align(h) / ALIGN)
+}
+
+/// The most rows `LLISP_IMAGE_TOKENS` allows an image, if it is set:
+/// a count from 1 to [`MAX_TOKENS`].
+pub fn max_tokens_from_env() -> Result<Option<usize>> {
+    match std::env::var("LLISP_IMAGE_TOKENS") {
+        Err(_) => Ok(None),
+        Ok(text) => match text.trim().parse::<usize>() {
+            Ok(n) if (1..=MAX_TOKENS).contains(&n) => Ok(Some(n)),
+            _ => Err(VisionError::Invalid(format!(
+                "LLISP_IMAGE_TOKENS is `{text}`, not a count from 1 to {MAX_TOKENS}"
+            ))),
+        },
+    }
 }
 
 /// Normalized pixels, planar (`[3][H][W]`), with `W` and `H` padded to
 /// multiples of [`ALIGN`]: the encoder's input. Returns the padded size
 /// too.
+#[cfg(test)]
 fn preprocess(width: usize, height: usize, rgb8: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
+    preprocess_within(width, height, rgb8, MAX_TOKENS)
+}
+
+/// [`preprocess`] with another most rows than [`MAX_TOKENS`].
+fn preprocess_within(
+    width: usize,
+    height: usize,
+    rgb8: &[u8],
+    max_tokens: usize,
+) -> Result<(usize, usize, Vec<f32>)> {
     if width == 0 || height == 0 {
         return Err(VisionError::Image(format!(
             "{width}x{height} has no pixels"
@@ -183,7 +223,7 @@ fn preprocess(width: usize, height: usize, rgb8: &[u8]) -> Result<(usize, usize,
             rgb8.len()
         )));
     }
-    let (w, h) = embed_size(width, height);
+    let (w, h) = embed_size_within(width, height, max_tokens);
     let resized;
     let src = if (w, h) == (width, height) {
         rgb8

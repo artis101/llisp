@@ -16,6 +16,23 @@ pub enum Input<'a> {
     Embedding(&'a [f32]),
 }
 
+/// The next-token scores a run of positions ends with.
+#[derive(Debug, Clone, Copy)]
+pub enum Head<'a> {
+    /// None.
+    Skip,
+    /// One per vocabulary entry, as [`Model::step_scored`] gives them.
+    All,
+    /// The scores of these tokens only, in this order: for each, the
+    /// number [`Head::All`] gives it.
+    Rows(&'a [u32]),
+}
+
+/// Whether a position is one of an image's.
+fn is_image(input: &Input) -> bool {
+    matches!(input, Input::Embedding(_))
+}
+
 /// Receives named intermediate values: the name the reference gives the
 /// tensor, the cache slot (or -1), and the values for this position.
 pub type Trace<'a> = &'a mut dyn FnMut(&str, i32, &[f32]);
@@ -456,8 +473,16 @@ impl Model {
         out
     }
 
-    /// The mixture of experts.
-    fn experts(&self, layer: &Layer, x: &[f32], slot: i32, trace: &mut Option<Trace>) -> Vec<f32> {
+    /// The mixture of experts: the `used` best ranked, weighted by their
+    /// probabilities over the sum of theirs.
+    fn experts(
+        &self,
+        layer: &Layer,
+        x: &[f32],
+        used: usize,
+        slot: i32,
+        trace: &mut Option<Trace>,
+    ) -> Vec<f32> {
         let hp = &self.hp;
         let logits = layer.router.apply(x);
         let probs: Vec<f32> = logits.iter().map(|&l| sigmoid(l)).collect();
@@ -468,7 +493,7 @@ impl Model {
         };
         let mut order: Vec<usize> = (0..hp.n_expert).collect();
         order.sort_by(|&a, &b| ranked[b].total_cmp(&ranked[a]).then(a.cmp(&b)));
-        let chosen = &order[..hp.n_expert_used];
+        let chosen = &order[..used];
         let sum: f32 = chosen.iter().map(|&e| probs[e]).sum::<f32>() + 1e-20;
         let weights: Vec<f32> = chosen
             .iter()
@@ -532,14 +557,16 @@ impl Model {
         out
     }
 
-    /// One layer visit. `slot` is the cache slot, `ip` the physical layer.
-    /// `blocks` holds the normalized residual streams that ended so far.
+    /// One layer visit. `slot` is the cache slot, `ip` the physical layer,
+    /// `used` the experts the position chooses. `blocks` holds the
+    /// normalized residual streams that ended so far.
     #[allow(clippy::too_many_arguments)]
     fn layer(
         &self,
         state: &mut State,
         slot: usize,
         ip: usize,
+        used: usize,
         cur: Vec<f32>,
         blocks: &mut Vec<Vec<f32>>,
         messages: Option<&[Vec<f32>]>,
@@ -763,7 +790,7 @@ impl Model {
             x = control(&x, &messages[3], looped, 3);
         }
         let x = norm(&x, &layer.ffn_norm, hp.rms_eps);
-        let moe = self.experts(layer, &x, label, trace);
+        let moe = self.experts(layer, &x, used, label, trace);
         let cache = &mut state.slots[slot];
         let ffn = self.convolve(
             &moe,
@@ -789,19 +816,38 @@ impl Model {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
             let mut hidden = Vec::new();
-            // As few batches as hold them, of even sizes: a short last
-            // batch would share its experts' weights among fewer.
-            let batches = inputs.len().div_ceil(super::graph::MAX_BATCH);
-            for inputs in inputs.chunks(inputs.len().div_ceil(batches)) {
-                let mut rows = Vec::with_capacity(inputs.len() * self.hp.n_embd);
-                for input in inputs {
-                    rows.extend(self.enter(input, &mut None));
+            // A batch chooses one number of experts, so where an image's
+            // positions choose fewer, images and text go apart.
+            let runs: Vec<&[Input]> = match self.image_experts {
+                Some(_) => inputs.chunk_by(|a, b| is_image(a) == is_image(b)).collect(),
+                None => vec![inputs],
+            };
+            for run in runs {
+                let used = self.experts_for(is_image(&run[0]));
+                // As few batches as hold them, of even sizes: a short last
+                // batch would share its experts' weights among fewer.
+                let batches = run.len().div_ceil(super::graph::MAX_BATCH);
+                for inputs in run.chunks(run.len().div_ceil(batches)) {
+                    let mut rows = Vec::with_capacity(inputs.len() * self.hp.n_embd);
+                    for input in inputs {
+                        rows.extend(self.enter(input, &mut None));
+                    }
+                    hidden = self
+                        .step_on_device(
+                            graph,
+                            accel,
+                            dev,
+                            state.pos,
+                            &rows,
+                            used,
+                            Head::Skip,
+                            false,
+                            &mut None,
+                        )
+                        .expect("the device runs the positions")
+                        .0;
+                    state.pos += inputs.len();
                 }
-                hidden = self
-                    .step_on_device(graph, accel, dev, state.pos, &rows, false, &mut None)
-                    .expect("the device runs the positions")
-                    .0;
-                state.pos += inputs.len();
             }
             dev.release(accel).expect("the device has memory");
             return hidden;
@@ -811,6 +857,73 @@ impl Model {
             hidden = self.step(state, input, None);
         }
         hidden
+    }
+
+    /// Evaluates several positions in a row, each with exactly the numbers
+    /// it gets one at a time, and returns the last one's final hidden
+    /// state and the scores `head` asks for: for each position the same
+    /// bits as [`Model::step_scored`] after [`Model::step`]s, with the
+    /// positions on the device going through the graph together.
+    pub fn steps_scored(
+        &self,
+        state: &mut State,
+        inputs: &[Input],
+        head: Head,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        assert!(!inputs.is_empty(), "no positions to evaluate");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
+            // What generation appends: text, which chooses every expert
+            // a position may.
+            assert!(
+                self.image_experts.is_none() || !inputs.iter().any(is_image),
+                "an image's positions go through `steps`"
+            );
+            let used = self.experts_for(false);
+            let mut out = (Vec::new(), None);
+            let chunks = inputs.chunks(super::graph::MAX_BATCH);
+            let last = chunks.len() - 1;
+            for (i, inputs) in chunks.enumerate() {
+                let mut rows = Vec::with_capacity(inputs.len() * self.hp.n_embd);
+                for input in inputs {
+                    rows.extend(self.enter(input, &mut None));
+                }
+                let wanted = if i == last { head } else { Head::Skip };
+                out = self
+                    .step_on_device(
+                        graph, accel, dev, state.pos, &rows, used, wanted, true, &mut None,
+                    )
+                    .expect("the device runs the positions");
+                state.pos += inputs.len();
+            }
+            dev.release(accel).expect("the device has memory");
+            let (hidden, scores) = out;
+            let scores = match (head, scores) {
+                (Head::Skip, _) => None,
+                (_, Some(scores)) => Some(scores),
+                (head, None) => Some(self.head_rows(&hidden, head)),
+            };
+            return (hidden, scores);
+        }
+        let (rest, last) = inputs.split_at(inputs.len() - 1);
+        for &input in rest {
+            self.step(state, input, None);
+        }
+        let hidden = self.step(state, last[0], None);
+        let scores = match head {
+            Head::Skip => None,
+            head => Some(self.head_rows(&hidden, head)),
+        };
+        (hidden, scores)
+    }
+
+    /// [`Model::logits`], cut down to the rows `head` asks for.
+    fn head_rows(&self, hidden: &[f32], head: Head) -> Vec<f32> {
+        let logits = self.logits(hidden);
+        match head {
+            Head::Rows(ids) => ids.iter().map(|&id| logits[id as usize]).collect(),
+            _ => logits,
+        }
     }
 
     /// What a position starts from: a token's embedding, normalized, or
@@ -864,11 +977,13 @@ impl Model {
         let _ = scored;
         let hp = &self.hp;
         let trace = &mut trace;
+        let used = self.experts_for(is_image(&input));
         let mut cur = self.enter(&input, trace);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
+            let head = if scored { Head::All } else { Head::Skip };
             let out = self
-                .step_on_device(graph, accel, dev, state.pos, &cur, scored, trace)
+                .step_on_device(graph, accel, dev, state.pos, &cur, used, head, false, trace)
                 .expect("the device runs the position");
             state.pos += 1;
             return out;
@@ -876,7 +991,7 @@ impl Model {
         let (start, end) = (hp.loop_start, hp.loop_end);
         let mut blocks: Vec<Vec<f32>> = Vec::new();
         for il in 0..start {
-            cur = self.layer(state, il, il, cur, &mut blocks, None, trace);
+            cur = self.layer(state, il, il, used, cur, &mut blocks, None, trace);
         }
         // Every pass over the core starts again from here. From the second
         // on, each layer also hears from the pass before: its blocks after
@@ -893,17 +1008,26 @@ impl Model {
             }
             for ip in start..end {
                 if pass == 0 {
-                    cur = self.layer(state, ip, ip, cur, &mut blocks, None, trace);
+                    cur = self.layer(state, ip, ip, used, cur, &mut blocks, None, trace);
                     continue;
                 }
                 let slot = hp.n_layer + (pass - 1) * (end - start) + (ip - start);
                 let looped = self.layers[ip].looped.as_ref().expect("a core layer loops");
                 let messages = mix(&bank, &bank_out, &looped.msg_query);
-                cur = self.layer(state, slot, ip, cur, &mut blocks, Some(&messages), trace);
+                cur = self.layer(
+                    state,
+                    slot,
+                    ip,
+                    used,
+                    cur,
+                    &mut blocks,
+                    Some(&messages),
+                    trace,
+                );
             }
         }
         for il in end..hp.n_layer {
-            cur = self.layer(state, il, il, cur, &mut blocks, None, trace);
+            cur = self.layer(state, il, il, used, cur, &mut blocks, None, trace);
         }
         let mixed = mix(&blocks, &cur, &self.output_res_query).remove(0);
         let hidden = norm(&mixed, &self.output_norm, hp.rms_eps);

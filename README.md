@@ -184,7 +184,14 @@ Each of these is a type or a test, not a convention.
   too, good to three digits each. Generation is one position at a time,
   about 20 a second, 18 at 4,000 positions. Images are projected on the
   GPU, about a second for a 1280x720 frame. `LLISP_TIMING` prints where
-  each turn's time went. The model's file is pinned in memory. On
+  each turn's time went. Under a grammar, a token the grammar leaves
+  no choice about is taken without asking the model, and only the tokens
+  it allows are scored; the output is the same, token for token. Two
+  switches make an image cheaper and are off unless set:
+  `LLISP_IMAGE_TOKENS` caps the positions a frame becomes by shrinking
+  it first (288 halved the time on 23 test questions with every answer
+  still right), and `LLISP_IMAGE_EXPERTS` has an image's positions
+  choose fewer experts (4 kept every answer; 1 did not). The model's file is pinned in memory. On
   Linux the same graph runs in CUDA kernels, correct and only partly tuned:
   on a Jetson Orin NX about 7 positions a second one at a time and 36 in
   batches, and the image projector takes about 5 s for a 1280x720 frame.

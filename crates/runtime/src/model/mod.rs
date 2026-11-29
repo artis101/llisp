@@ -44,7 +44,7 @@ use crate::{
 };
 
 use accel::{Accel, DevExperts, DevMatrix};
-pub use forward::{Input, Mark, State, Trace};
+pub use forward::{Head, Input, Mark, State, Trace};
 use mmap::Mmap;
 
 /// Why a model could not be loaded.
@@ -231,6 +231,10 @@ pub struct Model {
     /// The whole position on the device, when every large tensor is there.
     #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     pub(crate) graph: Option<graph::Graph>,
+    /// How many experts an image's positions choose, when
+    /// `LLISP_IMAGE_EXPERTS` asks for fewer than the file's count; text
+    /// positions always choose the file's count. Read once, at load.
+    pub(crate) image_experts: Option<usize>,
 }
 
 impl fmt::Debug for Model {
@@ -475,6 +479,18 @@ impl Model {
             return invalid("the file's dimensions are not ones this runtime evaluates");
         }
 
+        let image_experts = match std::env::var("LLISP_IMAGE_EXPERTS") {
+            Err(_) => None,
+            Ok(text) => match text.trim().parse::<usize>() {
+                Ok(k) if (1..=hp.n_expert_used).contains(&k) => Some(k),
+                _ => {
+                    return invalid(format!(
+                        "LLISP_IMAGE_EXPERTS is `{text}`, not a count from 1 to {}",
+                        hp.n_expert_used
+                    ));
+                }
+            },
+        };
         let accel = Accel::open(hp.vocab, hp.n_embd, hp.n_ff_exp, hp.n_expert_used);
         let loader = Loader {
             gguf,
@@ -587,6 +603,7 @@ impl Model {
             map: Arc::clone(&map),
             accel: None,
             graph: None,
+            image_experts,
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let graph = match &accel {
@@ -619,6 +636,15 @@ impl Model {
             })
             .sum();
         self.map.len() as u64 + dense(&self.output) + layers
+    }
+
+    /// How many experts a position of this kind chooses: the file's count,
+    /// or fewer for an image's where `LLISP_IMAGE_EXPERTS` asks for it.
+    pub fn experts_for(&self, image: bool) -> usize {
+        match self.image_experts {
+            Some(k) if image => k,
+            _ => self.hp.n_expert_used,
+        }
     }
 
     /// The device the large products run on, if any.

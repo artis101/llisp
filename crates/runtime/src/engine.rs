@@ -24,7 +24,7 @@ use llisp_engine::{
 
 use crate::{
     chat::{self, ChatVocab, Delta, Effort, Message, Parser, Part, PromptPart, Region},
-    model::{Input, Mark, Model, State},
+    model::{Head, Input, Mark, Model, State},
     sample::{self, Constraint, Controls, Sampler, SamplerParams, TokenTable},
     tokenizer::Tokenizer,
     vision::Projector,
@@ -96,7 +96,67 @@ struct Loaded {
     /// Parsed grammars by their text: a policy's grammar comes back with
     /// every turn.
     grammars: HashMap<String, Arc<sample::Grammar>>,
+    /// For the fast paths: each grammar's constraint at its start, whose
+    /// clones share the masks worked out in earlier turns.
+    constraints: HashMap<String, Constraint>,
+    /// The last turn's tokens.
+    last: Generation,
+    /// The most positions a frame becomes.
+    image_tokens: u32,
 }
+
+/// What a turn generated, for tests and measurements.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Generation {
+    /// Every token, control tokens included.
+    pub tokens: Vec<u32>,
+    pub stats: GenerationStats,
+}
+
+/// Where a turn's tokens came from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenerationStats {
+    /// Tokens generated.
+    pub tokens: usize,
+    /// Of those, the ones chosen under the grammar.
+    pub bound: usize,
+    /// The time those took, each with the evaluation of the position its
+    /// scores came from.
+    pub bound_time: Duration,
+    /// Tokens the grammar left no choice about, taken without scores (fast
+    /// paths only).
+    pub forced: usize,
+    /// Runs of forced tokens one after another, and the longest.
+    pub runs: usize,
+    pub longest: usize,
+    /// Runs through the model while generating, and the positions in them.
+    pub batches: usize,
+    pub batched: usize,
+    /// Positions whose scores were computed for the allowed tokens only.
+    pub narrow: usize,
+}
+
+/// Evaluates `tokens` after what the state holds, as one run with each
+/// position's own numbers, and returns the scores `head` asks for after
+/// the last of them.
+fn evaluate(
+    model: &Model,
+    state: &mut State,
+    seq: &mut Vec<Item>,
+    hidden: &mut Option<Vec<f32>>,
+    tokens: &[u32],
+    head: Head,
+) -> Option<Vec<f32>> {
+    let inputs: Vec<Input> = tokens.iter().map(|&id| Input::Token(id)).collect();
+    let (last, scores) = model.steps_scored(state, &inputs, head);
+    *hidden = Some(last);
+    seq.extend(tokens.iter().map(|&id| Item::Token(id)));
+    scores
+}
+
+/// Up to this many allowed tokens, a position's scores are computed for
+/// those tokens only.
+const NARROW: usize = 4096;
 
 impl ChatVocab for Tokenizer {
     fn id_of_special(&self, text: &str) -> Option<u32> {
@@ -328,6 +388,37 @@ impl Loaded {
         Ok(())
     }
 
+    /// The grammar's constraint at its start, or none without a grammar.
+    fn constraint(
+        &mut self,
+        grammar: Option<&llisp_engine::Grammar>,
+        shared: bool,
+    ) -> Result<Option<Constraint>> {
+        let Some(grammar) = grammar else {
+            return Ok(None);
+        };
+        if shared && let Some(constraint) = self.constraints.get(&grammar.gbnf) {
+            return Ok(Some(constraint.clone()));
+        }
+        let parsed = match self.grammars.get(&grammar.gbnf) {
+            Some(parsed) => Arc::clone(parsed),
+            None => {
+                let parsed = Arc::new(sample::Grammar::parse(&grammar.gbnf).map_err(backend)?);
+                self.grammars
+                    .insert(grammar.gbnf.clone(), Arc::clone(&parsed));
+                parsed
+            }
+        };
+        let constraint =
+            Constraint::with_controls(parsed, Arc::clone(&self.table), Controls::Rejected)
+                .with_end_tokens(&[self.end_message]);
+        if shared {
+            self.constraints
+                .insert(grammar.gbnf.clone(), constraint.clone());
+        }
+        Ok(Some(constraint))
+    }
+
     fn mark(&mut self) {
         if self
             .marks
@@ -399,6 +490,12 @@ const RUN: usize = 1024;
 /// The project's own engine.
 pub struct EdgeRuntime {
     loaded: Option<Loaded>,
+    /// Whether grammar-constrained generation takes its fast paths:
+    /// tokens the grammar forces go through the model in one run, without
+    /// scores, and a position with few allowed tokens is scored on those
+    /// alone. Both give the tokens the slow path gives. `LLISP_NO_FORWARD`
+    /// turns them off.
+    fast: bool,
     media_dir: Option<PathBuf>,
     /// Makes the projector for a model that names one.
     #[allow(clippy::type_complexity)]
@@ -418,6 +515,7 @@ impl EdgeRuntime {
     pub fn new() -> Self {
         EdgeRuntime {
             loaded: None,
+            fast: std::env::var_os("LLISP_NO_FORWARD").is_none(),
             media_dir: None,
             projector: None,
         }
@@ -442,6 +540,21 @@ impl EdgeRuntime {
     ) -> Self {
         self.projector = Some(Box::new(open));
         self
+    }
+
+    /// Turns the fast paths of grammar-constrained generation on or off.
+    pub fn set_fast_paths(&mut self, on: bool) {
+        self.fast = on;
+    }
+
+    /// What the last turn generated.
+    pub fn last_generation(&self) -> Option<&Generation> {
+        self.loaded.as_ref().map(|loaded| &loaded.last)
+    }
+
+    /// The loaded model, if one is.
+    pub fn model(&self) -> Option<&Model> {
+        self.loaded.as_ref().map(|loaded| &loaded.model)
     }
 
     fn loaded(&mut self) -> Result<&mut Loaded> {
@@ -505,6 +618,12 @@ impl Engine for EdgeRuntime {
         let end_message = tokenizer
             .special("<|end_message|>")
             .ok_or_else(|| backend("the vocabulary has no <|end_message|>"))?;
+        // The projector gives one embedding per 40 by 40 pixels; a frame
+        // from the media backend is at most 1280 wide. Fewer where
+        // `LLISP_IMAGE_TOKENS` caps them.
+        let image_tokens = crate::vision::max_tokens_from_env()
+            .map_err(backend)?
+            .map_or(1024, |cap| cap.min(1024)) as u32;
         let state = State::new(&weights);
         let marks = vec![state.mark()];
         let table = Arc::new(TokenTable::new(&tokenizer));
@@ -521,6 +640,9 @@ impl Engine for EdgeRuntime {
             end_message,
             table,
             grammars: HashMap::new(),
+            constraints: HashMap::new(),
+            last: Generation::default(),
+            image_tokens,
         });
         Ok(())
     }
@@ -542,72 +664,34 @@ impl Engine for EdgeRuntime {
         request: &GenerateRequest<'_>,
         on_text: &mut dyn FnMut(&str),
     ) -> Result<Turn> {
+        let fast = self.fast;
         let (tokens_in, tokens_cached, starts_in) = self.prepare(request.context)?;
         let loaded = self.loaded()?;
         let budget = (CONTEXT_LEN - tokens_in).min(request.max_tokens);
         let mut generated: Vec<u32> = Vec::new();
-        // The grammar binds inside the answer block only. The model opens
-        // its turn with block headers and, usually, a thinking block; a
-        // grammar that had to match those would either forbid them or, by
-        // accepting them as free text, accept everything after them too.
-        let mut constraint = match request.grammar {
-            Some(grammar) => {
-                let parsed = match loaded.grammars.get(&grammar.gbnf) {
-                    Some(parsed) => Arc::clone(parsed),
-                    None => {
-                        let parsed =
-                            Arc::new(sample::Grammar::parse(&grammar.gbnf).map_err(backend)?);
-                        loaded
-                            .grammars
-                            .insert(grammar.gbnf.clone(), Arc::clone(&parsed));
-                        parsed
-                    }
-                };
-                Some(
-                    Constraint::with_controls(
-                        parsed,
-                        Arc::clone(&loaded.table),
-                        Controls::Rejected,
-                    )
-                    .with_end_tokens(&[loaded.end_message]),
-                )
-            }
-            None => None,
-        };
+        let mut constraint = loaded.constraint(request.grammar, fast)?;
         let mut sampler = Sampler::new(SamplerParams {
             temperature: request.sampling.temperature,
             seed: request.sampling.seed,
             ..SamplerParams::default()
         });
         let mut spent = [Duration::ZERO; 3];
+        let mut stats = GenerationStats::default();
         // Whether every token of the answer went through the grammar.
         let mut vouched = true;
-        let mut scores: Option<Vec<f32>> = None;
+        let end_message = loaded.end_message;
         let parsed = {
             let mut parser = Parser::new(&loaded.tokenizer, starts_in).map_err(backend)?;
-            while (generated.len() as u32) < budget {
-                let started = Instant::now();
-                let hidden = loaded
-                    .hidden
-                    .as_ref()
-                    .ok_or_else(|| backend("no position has been evaluated"))?;
-                // A position evaluated here left its scores with it.
-                let logits = match scores.take() {
-                    Some(scores) => scores,
-                    None => loaded.model.logits(hidden),
-                };
-                spent[0] += started.elapsed();
-                let started = Instant::now();
-                let bound = constraint
-                    .as_ref()
-                    .filter(|_| parser.region() == Region::Text);
-                let id = sampler
-                    .sample(&logits, bound)
-                    .ok_or_else(|| backend("the grammar allows no token here"))?;
+            // A chosen token's way into the turn, whichever way it was
+            // chosen. False when the turn ends with it.
+            let mut take = |id: u32,
+                            parser: &mut Parser,
+                            constraint: &mut Option<Constraint>,
+                            generated: &mut Vec<u32>| {
                 generated.push(id);
                 let step = parser.feed(id);
-                if let (Some(constraint), Region::Text) = (&mut constraint, step.region) {
-                    if id == loaded.end_message {
+                if let (Some(constraint), Region::Text) = (constraint, step.region) {
+                    if id == end_message {
                         // A later answer block starts the grammar again.
                         constraint.reset();
                     } else if constraint.accept(id).is_err() {
@@ -622,28 +706,207 @@ impl Engine for EdgeRuntime {
                 if let Delta::Content(text) = step.delta {
                     on_text(&text);
                 }
-                spent[1] += started.elapsed();
-                if parser.region() == Region::Ended {
-                    break;
+                parser.region() != Region::Ended
+            };
+            if fast {
+                // Tokens chosen and not yet evaluated. A token is
+                // evaluated when the scores after it are needed, so the
+                // tokens the grammar forces after it go through the model
+                // in the same batch.
+                let mut pending: Vec<u32> = Vec::new();
+                let mut rows: Vec<u32> = Vec::new();
+                let mut run = 0;
+                while (generated.len() as u32) < budget {
+                    let position = Instant::now();
+                    let started = Instant::now();
+                    let bound = constraint
+                        .as_ref()
+                        .filter(|_| parser.region() == Region::Text);
+                    let allowed = bound.map(|bound| bound.allowed());
+                    // Where the grammar allows exactly one token, the
+                    // sampler picks it whatever the scores are.
+                    let forced = allowed
+                        .as_ref()
+                        .filter(|allowed| allowed.count() == 1)
+                        .and_then(|allowed| allowed.iter().next());
+                    let id = match forced {
+                        Some(id) => {
+                            sampler.forced();
+                            stats.forced += 1;
+                            run += 1;
+                            if run == 1 {
+                                stats.runs += 1;
+                            }
+                            stats.longest = stats.longest.max(run);
+                            spent[1] += started.elapsed();
+                            id
+                        }
+                        None => {
+                            run = 0;
+                            let logits = if pending.is_empty() {
+                                // The position the prompt ended on.
+                                let hidden = loaded
+                                    .hidden
+                                    .as_ref()
+                                    .ok_or_else(|| backend("no position has been evaluated"))?;
+                                let logits = loaded.model.logits(hidden);
+                                spent[0] += started.elapsed();
+                                logits
+                            } else {
+                                // Few tokens allowed: only their rows of
+                                // the output head are computed.
+                                let narrow = allowed.as_ref().filter(|a| a.count() <= NARROW);
+                                rows.clear();
+                                if let Some(allowed) = narrow {
+                                    rows.extend(allowed.iter());
+                                }
+                                let head = match narrow {
+                                    Some(_) => Head::Rows(&rows),
+                                    None => Head::All,
+                                };
+                                let scores = evaluate(
+                                    &loaded.model,
+                                    &mut loaded.state,
+                                    &mut loaded.seq,
+                                    &mut loaded.hidden,
+                                    &pending,
+                                    head,
+                                )
+                                .ok_or_else(|| backend("the position left no scores"))?;
+                                stats.batches += 1;
+                                stats.batched += pending.len();
+                                pending.clear();
+                                spent[2] += started.elapsed();
+                                let started = Instant::now();
+                                let logits = match narrow {
+                                    // The others at negative infinity,
+                                    // where no sampler path takes them
+                                    // while an allowed token scores above.
+                                    Some(_) => {
+                                        stats.narrow += 1;
+                                        let mut wide =
+                                            vec![f32::NEG_INFINITY; loaded.model.hp.vocab];
+                                        for (&id, &score) in rows.iter().zip(&scores) {
+                                            wide[id as usize] = score;
+                                        }
+                                        wide
+                                    }
+                                    None => scores,
+                                };
+                                spent[0] += started.elapsed();
+                                logits
+                            };
+                            let started = Instant::now();
+                            let id = sampler
+                                .sample(&logits, bound)
+                                .ok_or_else(|| backend("the grammar allows no token here"))?;
+                            spent[1] += started.elapsed();
+                            id
+                        }
+                    };
+                    let started = Instant::now();
+                    let was_bound = bound.is_some();
+                    let goes_on = take(id, &mut parser, &mut constraint, &mut generated);
+                    spent[1] += started.elapsed();
+                    if was_bound {
+                        stats.bound += 1;
+                        stats.bound_time += position.elapsed();
+                    }
+                    if !goes_on {
+                        break;
+                    }
+                    pending.push(id);
                 }
-                let started = Instant::now();
-                // The parser borrows the tokenizer, not the state.
-                let (hidden, next) = loaded
-                    .model
-                    .step_scored(&mut loaded.state, Input::Token(id));
-                scores = Some(next);
-                loaded.hidden = Some(hidden);
-                loaded.seq.push(Item::Token(id));
-                spent[2] += started.elapsed();
+                if !pending.is_empty() {
+                    // The last tokens join the sequence, as every token
+                    // that does not end the turn does.
+                    let started = Instant::now();
+                    evaluate(
+                        &loaded.model,
+                        &mut loaded.state,
+                        &mut loaded.seq,
+                        &mut loaded.hidden,
+                        &pending,
+                        Head::Skip,
+                    );
+                    stats.batches += 1;
+                    stats.batched += pending.len();
+                    spent[2] += started.elapsed();
+                    if constraint.is_some() && parser.region() == Region::Text {
+                        stats.bound_time += started.elapsed();
+                    }
+                }
+            } else {
+                let mut scores: Option<Vec<f32>> = None;
+                while (generated.len() as u32) < budget {
+                    let position = Instant::now();
+                    let started = Instant::now();
+                    let hidden = loaded
+                        .hidden
+                        .as_ref()
+                        .ok_or_else(|| backend("no position has been evaluated"))?;
+                    // A position evaluated here left its scores with it.
+                    let logits = match scores.take() {
+                        Some(scores) => scores,
+                        None => loaded.model.logits(hidden),
+                    };
+                    spent[0] += started.elapsed();
+                    let started = Instant::now();
+                    let bound = constraint
+                        .as_ref()
+                        .filter(|_| parser.region() == Region::Text);
+                    let id = sampler
+                        .sample(&logits, bound)
+                        .ok_or_else(|| backend("the grammar allows no token here"))?;
+                    let was_bound = bound.is_some();
+                    let goes_on = take(id, &mut parser, &mut constraint, &mut generated);
+                    spent[1] += started.elapsed();
+                    if was_bound {
+                        stats.bound += 1;
+                        stats.bound_time += position.elapsed();
+                    }
+                    if !goes_on {
+                        break;
+                    }
+                    // The position evaluated next is the one whose scores
+                    // the next token is chosen from: its time goes with
+                    // that token, as it does on the fast path.
+                    let next_bound = constraint.is_some() && parser.region() == Region::Text;
+                    let started = Instant::now();
+                    // The parser borrows the tokenizer, not the state.
+                    let (hidden, next) = loaded
+                        .model
+                        .step_scored(&mut loaded.state, Input::Token(id));
+                    scores = Some(next);
+                    loaded.hidden = Some(hidden);
+                    loaded.seq.push(Item::Token(id));
+                    spent[2] += started.elapsed();
+                    if next_bound {
+                        stats.bound_time += started.elapsed();
+                    }
+                }
             }
             parser.finish()
         };
+        stats.tokens = generated.len();
         if timing() {
             let [logits, sample, step] = spent.map(|d| d.as_secs_f32());
             eprintln!(
                 "timing: {} tokens generated: logits {logits:.2} s, sampling {sample:.2} s, positions {step:.2} s",
                 generated.len()
             );
+            if fast && constraint.is_some() {
+                eprintln!(
+                    "timing: {} tokens under the grammar, {} of them forced in {} runs (longest {}); {} batches of {} positions; {} positions scored on the allowed rows only",
+                    stats.bound,
+                    stats.forced,
+                    stats.runs,
+                    stats.longest,
+                    stats.batches,
+                    stats.batched,
+                    stats.narrow,
+                );
+            }
         }
         if std::env::var_os("LLISP_TRACE_TOKENS").is_some() {
             // The raw turn, control tokens spelled out, for debugging.
@@ -652,6 +915,8 @@ impl Engine for EdgeRuntime {
                 .flat_map(|&id| loaded.tokenizer.token_to_text(id).to_vec())
                 .collect();
             eprintln!("turn: {}", String::from_utf8_lossy(&raw));
+            let ids: Vec<String> = generated.iter().map(u32::to_string).collect();
+            eprintln!("turn ids: {}", ids.join(" "));
         }
         let mut output = output(&parsed.content);
         // A call is only taken from an answer the grammar vouches for.
@@ -663,10 +928,15 @@ impl Engine for EdgeRuntime {
         if !parsed.ended && matches!(&output, Output::Text(text) if text.starts_with('{')) {
             output = Output::Text(String::new());
         }
+        let tokens_out = generated.len() as u32;
+        loaded.last = Generation {
+            tokens: generated,
+            stats,
+        };
         Ok(Turn {
             output,
             tokens_in,
-            tokens_out: generated.len() as u32,
+            tokens_out,
             tokens_cached,
         })
     }
@@ -709,9 +979,10 @@ impl GrammarDecoding for EdgeRuntime {}
 
 impl ImageInput for EdgeRuntime {
     fn image_tokens(&self, _image: &MediaHandle) -> Result<u32> {
-        // The projector gives one embedding per 40 by 40 pixels; a frame
-        // from the media backend is at most 1280 wide.
-        Ok(1024)
+        Ok(self
+            .loaded
+            .as_ref()
+            .map_or(1024, |loaded| loaded.image_tokens))
     }
 }
 
