@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use llisp_caps::{CapError, CapResult, Capability, MediaStore};
 use llisp_core::{CapId, CapabilitySpec, CostHint, Effect, MediaKind};
-use llisp_media::{Media, Source};
+use llisp_media::{Media, Pin, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -51,6 +51,22 @@ impl Settings {
             // A real camera's host and port are its declared network effect.
             if !camera.is_test() && (camera.host.is_empty() || camera.port == 0) {
                 return Err(format!("camera `{name}` needs a `host` and a `port`"));
+            }
+            if camera.verify_host.is_some() && camera.ca_file.is_none() {
+                return Err(format!(
+                    "camera `{name}` has a `verify_host` and no `ca_file`"
+                ));
+            }
+            if let Some(pin) = camera.pin() {
+                let secure = ["rtsps://", "https://"];
+                if !secure
+                    .iter()
+                    .any(|scheme| camera.stream_url.starts_with(scheme))
+                {
+                    return Err(format!("camera `{name}` has a `ca_file` and no TLS stream"));
+                }
+                pin.check()
+                    .map_err(|why| format!("camera `{name}`: {why}"))?;
             }
         }
         Ok(())
@@ -100,6 +116,14 @@ pub struct Camera {
     /// a generated picture with that label instead of a stream, so the whole
     /// path can be proven without a camera.
     pub stream_url: String,
+    /// A PEM file of the only certificate authorities this camera's server
+    /// may be signed by, as a path from where the shell runs. Without it
+    /// the stream's certificate is not checked at all.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// The name that certificate must carry, when it is not `host`.
+    #[serde(default)]
+    pub verify_host: Option<String>,
 }
 
 impl Camera {
@@ -112,8 +136,19 @@ impl Camera {
     pub fn source(&self) -> Source {
         match self.stream_url.strip_prefix(TEST) {
             Some(label) => Source::TestPattern(label.to_string()),
-            None => Source::Stream(self.stream_url.clone()),
+            None => match self.pin() {
+                Some(pin) => Source::PinnedStream(self.stream_url.clone(), pin),
+                None => Source::Stream(self.stream_url.clone()),
+            },
         }
+    }
+
+    /// What this camera's server must present, if the settings pin it.
+    fn pin(&self) -> Option<Pin> {
+        self.ca_file.clone().map(|ca_file| Pin {
+            ca_file,
+            verify_host: self.verify_host.clone(),
+        })
     }
 
     /// The connection a snapshot opens. A test camera opens none.
@@ -298,6 +333,8 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 9,
             stream_url: "rtsp://127.0.0.1:9/SECRET".to_string(),
+            ca_file: None,
+            verify_host: None,
         }];
         let mut list = CameraList::new(cameras.clone());
         let media = llisp_media::for_this_platform(None, Some(Duration::from_secs(4)));

@@ -56,9 +56,41 @@ pub enum Source {
     /// A stream URL: `rtsp`, `rtsps`, `http` or `https`. It is a resource
     /// and may carry a token.
     Stream(String),
+    /// The same, read only from a server that proves who it is: an
+    /// `rtsps` or `https` stream whose certificate must chain to the
+    /// authorities in a file kept with the settings.
+    PinnedStream(String, Pin),
     /// A generated picture with this label and the current time drawn on
     /// it, so the whole path can be proven without a camera.
     TestPattern(String),
+}
+
+/// What a pinned stream's server must present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pin {
+    /// A PEM file of the certificate authorities to trust for this stream,
+    /// and no others.
+    pub ca_file: String,
+    /// The name the certificate must carry, when it is not the host in the
+    /// URL: a camera hub reached by address presents its own name.
+    pub verify_host: Option<String>,
+}
+
+impl Pin {
+    /// What is wrong with this pin, if anything. Both values become
+    /// arguments of the media program, so neither may look like an option.
+    pub fn check(&self) -> Result<(), &'static str> {
+        if self.ca_file.is_empty() || self.ca_file.starts_with('-') {
+            return Err("`ca_file` must be a file path");
+        }
+        if let Some(host) = &self.verify_host {
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+            if host.is_empty() || host.starts_with('-') || !host.chars().all(plain) {
+                return Err("`verify_host` must be a plain host name");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Never prints a stream URL, so a source cannot leak through `{:?}`.
@@ -66,6 +98,7 @@ impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Stream(_) => write!(f, "Stream(..)"),
+            Source::PinnedStream(..) => write!(f, "PinnedStream(..)"),
             Source::TestPattern(label) => write!(f, "TestPattern({label:?})"),
         }
     }
@@ -158,12 +191,12 @@ impl Ffmpeg {
     /// decode gets the rest. ffmpeg's messages are not read, so a failure
     /// that has nothing to do with the decoder is retried too; both tries
     /// together still end by the deadline.
-    fn stream(&mut self, input: &str) -> Result<Vec<u8>, MediaError> {
+    fn stream(&mut self, input: &str, pin: Option<&Pin>) -> Result<Vec<u8>, MediaError> {
         let deadline = Instant::now() + self.timeout;
         let hwaccel = self.hwaccel.filter(|_| !self.hardware_failed);
         if hwaccel.is_some() {
             let first = Instant::now() + self.timeout / 2;
-            match self.run(&stream_args(input, hwaccel), first) {
+            match self.run(&stream_args(input, hwaccel, pin), first) {
                 Ok(jpeg) => return Ok(jpeg),
                 // No program to run: software decode would not start either.
                 Err(Stopped::Failed(error @ MediaError::Start(_))) => return Err(error),
@@ -171,7 +204,7 @@ impl Ffmpeg {
             }
         }
         let jpeg = self
-            .run(&stream_args(input, None), deadline)
+            .run(&stream_args(input, None, pin), deadline)
             .map_err(|stopped| self.error(stopped))?;
         self.hardware_failed = hwaccel.is_some();
         Ok(jpeg)
@@ -217,7 +250,17 @@ impl Media for Ffmpeg {
                         "a stream URL starts with rtsp://, rtsps://, http:// or https://",
                     ));
                 }
-                self.stream(url)
+                self.stream(url, None)
+            }
+            Source::PinnedStream(url, pin) => {
+                // A certificate can only be checked where there is one.
+                if !url.starts_with("rtsps://") && !url.starts_with("https://") {
+                    return Err(MediaError::Source(
+                        "a pinned stream URL starts with rtsps:// or https://",
+                    ));
+                }
+                pin.check().map_err(MediaError::Source)?;
+                self.stream(url, Some(pin))
             }
             Source::TestPattern(label) => {
                 let args = test_pattern_args(label, llisp_core::now())?;
@@ -260,7 +303,7 @@ fn strings(parts: &[&str]) -> Vec<String> {
 }
 
 /// The arguments that take one frame from `input`.
-fn stream_args(input: &str, hwaccel: Option<&str>) -> Vec<String> {
+fn stream_args(input: &str, hwaccel: Option<&str>, pin: Option<&Pin>) -> Vec<String> {
     let mut args = strings(&QUIET);
     if let Some(hwaccel) = hwaccel {
         args.extend(strings(&["-hwaccel", hwaccel]));
@@ -269,6 +312,14 @@ fn stream_args(input: &str, hwaccel: Option<&str>) -> Vec<String> {
     // ffmpeg refuses the option on any other kind of input.
     if input.starts_with("rtsp://") || input.starts_with("rtsps://") {
         args.extend(strings(&["-rtsp_transport", "tcp"]));
+    }
+    // Without these ffmpeg accepts any certificate: TLS that hides the
+    // stream's token from the network but not from an impostor.
+    if let Some(pin) = pin {
+        args.extend(strings(&["-ca_file", &pin.ca_file, "-tls_verify", "1"]));
+        if let Some(host) = &pin.verify_host {
+            args.extend(strings(&["-verifyhost", host]));
+        }
     }
     args.extend(strings(&["-i", input]));
     args.extend(strings(&[
@@ -413,7 +464,7 @@ mod tests {
     #[test]
     fn the_argument_vectors_are_what_was_checked_against_ffmpeg() {
         assert_eq!(
-            stream_args("rtsps://192.0.2.10:7441/x", Some("videotoolbox")).join(" "),
+            stream_args("rtsps://192.0.2.10:7441/x", Some("videotoolbox"), None).join(" "),
             "-nostdin -hide_banner -loglevel error -hwaccel videotoolbox \
              -rtsp_transport tcp -i rtsps://192.0.2.10:7441/x \
              -vf scale='min(1280,iw)':-2 \
@@ -421,7 +472,7 @@ mod tests {
         );
         // Not RTSP, no hardware: neither option is passed.
         assert_eq!(
-            stream_args("http://192.0.2.10:80/x", None).join(" "),
+            stream_args("http://192.0.2.10:80/x", None, None).join(" "),
             "-nostdin -hide_banner -loglevel error -i http://192.0.2.10:80/x \
              -vf scale='min(1280,iw)':-2 \
              -an -frames:v 1 -c:v mjpeg -q:v 3 -f image2pipe pipe:1"
@@ -454,6 +505,39 @@ mod tests {
                 "pipe:1",
             ]
         );
+    }
+
+    #[test]
+    fn a_pinned_stream_asks_for_its_certificate_to_be_checked() {
+        let pin = Pin {
+            ca_file: "certs/hub.pem".to_string(),
+            verify_host: Some("hub.example".to_string()),
+        };
+        let args = stream_args("rtsps://192.0.2.10:7441/x", None, Some(&pin)).join(" ");
+        assert!(args.contains(
+            "-rtsp_transport tcp -ca_file certs/hub.pem -tls_verify 1 -verifyhost hub.example \
+             -i rtsps://192.0.2.10:7441/x"
+        ));
+    }
+
+    #[test]
+    fn a_pin_cannot_smuggle_an_option_or_guard_a_plain_stream() {
+        let pin = |ca: &str, host: Option<&str>| Pin {
+            ca_file: ca.to_string(),
+            verify_host: host.map(str::to_string),
+        };
+        assert!(pin("certs/hub.pem", Some("hub.example")).check().is_ok());
+        assert!(pin("-y", None).check().is_err());
+        assert!(pin("", None).check().is_err());
+        assert!(pin("a.pem", Some("-i")).check().is_err());
+        assert!(pin("a.pem", Some("a b")).check().is_err());
+
+        let mut media = Ffmpeg::new(DEFAULT_PROGRAM, Duration::from_secs(1));
+        let plain =
+            Source::PinnedStream("rtsp://127.0.0.1:9/SECRET".to_string(), pin("a.pem", None));
+        let error = media.snapshot(&plain).unwrap_err();
+        assert!(matches!(error, MediaError::Source(_)));
+        assert!(!error.to_string().contains("SECRET"));
     }
 
     #[test]
@@ -527,7 +611,7 @@ mod tests {
         }
         // Hardware decode is asked for first where the platform has it; if
         // it fails or hangs, software decode still gives the picture.
-        let jpeg = media.stream(path);
+        let jpeg = media.stream(path, None);
         let _ = std::fs::remove_file(&file);
         assert_eq!(size(&jpeg.unwrap()), (1280, 720));
         eprintln!(
@@ -564,9 +648,9 @@ mod tests {
         }
         // An accelerator ffmpeg does not have stands in for one that fails.
         media.hwaccel = Some("no-such-accelerator");
-        let first = media.stream(path);
+        let first = media.stream(path, None);
         let failed_after_first = media.hardware_failed;
-        let second = media.stream(path);
+        let second = media.stream(path, None);
         let _ = std::fs::remove_file(&file);
         assert_eq!(size(&first.unwrap()), (320, 180));
         assert!(failed_after_first, "hardware decode was not seen to fail");
