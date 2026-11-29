@@ -155,13 +155,28 @@ fn greedy(logits: &[f32], constraint: Option<&Constraint>) -> Option<u32> {
     if constraint.allows(first) {
         return Some(first);
     }
+    // The reference now masks the refused tokens to negative infinity and
+    // runs the same loop again from token 0. A refused token 0 is held at
+    // negative infinity, so only a logit above that takes over: a NaN is
+    // passed over unless it belongs to an allowed token 0. Where nothing
+    // allowed beats negative infinity the reference keeps the refused
+    // token 0; here the first allowed token is taken instead.
     let allowed = constraint.allowed();
-    best(
-        logits,
-        allowed
-            .iter()
-            .take_while(|&id| (id as usize) < logits.len()),
-    )
+    let mut ids = allowed
+        .iter()
+        .take_while(|&id| (id as usize) < logits.len())
+        .peekable();
+    let first_allowed = *ids.peek()?;
+    let (mut held, mut top) = (None, f32::NEG_INFINITY);
+    for id in ids {
+        let logit = logits[id as usize];
+        if id == 0 {
+            (held, top) = (Some(0), logit);
+        } else if logit > top {
+            (held, top) = (Some(id), logit);
+        }
+    }
+    Some(held.unwrap_or(first_allowed))
 }
 
 /// `llama_sampler_top_k_impl`: the `k` highest logits, highest first.
@@ -323,6 +338,21 @@ mod tests {
         };
         assert_eq!(sampler.sample(&logits[..5], Some(&done)), None);
         assert_eq!(sampler.sample(&logits, Some(&done)), Some(5));
+
+        // A NaN on an allowed token does not win the masked pick: the
+        // reference holds the refused token 0 at negative infinity and only
+        // a greater logit moves it.
+        let either = self::constraint("root ::= [bc]");
+        let nan = [9.0, f32::NAN, 5.0, 0.0, 0.0, 0.0];
+        assert_eq!(sampler.sample(&nan, Some(&either)), Some(2));
+        // Nothing allowed above negative infinity: the first allowed token,
+        // where the reference would keep the refused token 0.
+        let none = [9.0, f32::NAN, f32::NEG_INFINITY, 0.0, 0.0, 0.0];
+        assert_eq!(sampler.sample(&none, Some(&either)), Some(1));
+        // An allowed token 0 is held at its own logit and wins a tie.
+        let first = self::constraint("root ::= [ab]");
+        let tie = [1.0, 1.0, 0.0, 9.0, 0.0, 0.0];
+        assert_eq!(sampler.sample(&tie, Some(&first)), Some(0));
     }
 
     #[test]

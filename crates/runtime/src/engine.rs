@@ -190,7 +190,10 @@ fn messages(context: &[Segment]) -> Result<(Vec<Message>, Vec<&MediaHandle>)> {
 /// What the model's answer is. Output that opens with `{` is a call only
 /// if it is exactly one: a capability name and an object of arguments.
 fn output(content: &str) -> Output {
-    let text = content.trim();
+    // Only the blanks the answer grammar itself keeps out of an answer's
+    // start: a wider trim would let an answer that the grammar took as
+    // text, for the other blank it opens with, be read as a call.
+    let text = content.trim_matches([' ', '\t', '\n', '\r']);
     if !text.starts_with('{') {
         return Output::Text(text.to_string());
     }
@@ -216,6 +219,15 @@ impl Loaded {
                     items.extend(
                         self.tokenizer
                             .tokenize(text, true)
+                            .into_iter()
+                            .map(Item::Token),
+                    );
+                }
+                // A message's own text is never control tokens.
+                PromptPart::Input(text) => {
+                    items.extend(
+                        self.tokenizer
+                            .tokenize(text, false)
                             .into_iter()
                             .map(Item::Token),
                     );
@@ -568,6 +580,8 @@ impl Engine for EdgeRuntime {
             ..SamplerParams::default()
         });
         let mut spent = [Duration::ZERO; 3];
+        // Whether every token of the answer went through the grammar.
+        let mut vouched = true;
         let mut scores: Option<Vec<f32>> = None;
         let parsed = {
             let mut parser = Parser::new(&loaded.tokenizer, starts_in).map_err(backend)?;
@@ -596,10 +610,13 @@ impl Engine for EdgeRuntime {
                     if id == loaded.end_message {
                         // A later answer block starts the grammar again.
                         constraint.reset();
-                    } else {
-                        // A token the parser read as answer text without
-                        // the grammar having been asked is let through.
-                        let _ = constraint.accept(id);
+                    } else if constraint.accept(id).is_err() {
+                        // The parser read as answer text a token the
+                        // grammar was not asked about and does not take:
+                        // the model wrote text where a block's header
+                        // belongs. It is let through as text, and the
+                        // answer is then not one the grammar vouches for.
+                        vouched = false;
                     }
                 }
                 if let Delta::Content(text) = step.delta {
@@ -637,6 +654,10 @@ impl Engine for EdgeRuntime {
             eprintln!("turn: {}", String::from_utf8_lossy(&raw));
         }
         let mut output = output(&parsed.content);
+        // A call is only taken from an answer the grammar vouches for.
+        if !vouched && matches!(output, Output::Call(_)) {
+            output = Output::Text(parsed.content.clone());
+        }
         // A turn cut off in the middle of a call is a fragment of JSON,
         // not an answer: no text, which the shell records as the limit.
         if !parsed.ended && matches!(&output, Output::Text(text) if text.starts_with('{')) {

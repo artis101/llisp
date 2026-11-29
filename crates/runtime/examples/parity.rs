@@ -3,6 +3,9 @@
 //!
 //! usage: parity <model.gguf> <recording directory> [max tokens]
 //!
+//! With PARITY_BATCHED set, the scores are compared again with each
+//! position's prefix evaluated in batches.
+//!
 //! A recording directory holds `manifest.json`, `logits_plain.bin` and
 //! `tensors/`, as the reference recorder writes them.
 
@@ -123,6 +126,83 @@ fn main() {
         println!("{stem:>24}  max {max:.3e}  rel {relative:.3e}  slot {slot}");
     }
 
+    // Routing: where the experts we chose are not the reference's, and
+    // how close a call that was by our own ranking. The chosen experts
+    // are traced by the processor's graph (LLISP_HYBRID or LLISP_CPU).
+    let n_expert = model.hp.n_expert;
+    let used = model.hp.n_expert_used;
+    let (mut visits, mut differ) = (0, 0);
+    let mut first: HashMap<usize, (i32, f32)> = HashMap::new();
+    for tensor in manifest["tensors"].as_array().unwrap_or(&empty) {
+        if tensor["stem"].as_str() != Some("ffn_moe_probs") || tensor["occ"].as_u64() != Some(0) {
+            continue;
+        }
+        let slot = tensor["slot"].as_i64().unwrap_or(-1) as i32;
+        let (Some(ours), Some(ranked)) = (
+            traced.get(&("ffn_moe_topk".to_string(), slot)),
+            traced.get(&("ffn_moe_ranked".to_string(), slot)),
+        ) else {
+            continue;
+        };
+        let probs = floats(&dir.join(tensor["file"].as_str().expect("a file")));
+        let weights = floats(&dir.join(format!("tensors/ffn_moe_weights-{slot}.0.bin")));
+        for position in 0..tokens.len() {
+            let probs = &probs[position * n_expert..(position + 1) * n_expert];
+            let weights = &weights[position * used..(position + 1) * used];
+            let mine: Vec<usize> = ours[position * used..(position + 1) * used]
+                .iter()
+                .map(|&e| e as usize)
+                .collect();
+            let ranked = &ranked[position * n_expert..(position + 1) * n_expert];
+            let theirs: Vec<usize> = (0..n_expert)
+                .filter(|&e| weights.contains(&probs[e]))
+                .collect();
+            visits += 1;
+            let extra: Vec<usize> = theirs
+                .iter()
+                .copied()
+                .filter(|e| !mine.contains(e))
+                .collect();
+            if extra.is_empty() {
+                continue;
+            }
+            differ += 1;
+            // Our weakest choice against the best of theirs we left out.
+            let weakest = mine
+                .iter()
+                .map(|&e| ranked[e])
+                .fold(f32::INFINITY, f32::min);
+            let best = extra
+                .iter()
+                .map(|&e| ranked[e])
+                .fold(f32::NEG_INFINITY, f32::max);
+            let entry = first.entry(position).or_insert((slot, weakest - best));
+            if slot < entry.0 {
+                *entry = (slot, weakest - best);
+            }
+        }
+    }
+    if visits > 0 {
+        println!(
+            "routing: {differ} of {visits} layer visits chose other experts than the reference"
+        );
+        // A position's later visits follow from its first difference,
+        // so that one says how close the call was.
+        let mut gaps: Vec<f32> = first.values().map(|entry| entry.1).collect();
+        gaps.sort_by(f32::total_cmp);
+        if !gaps.is_empty() {
+            println!(
+                "  {} of {} positions have one; the first, in our ranking of experts, is by a median of \
+                 {:.1e}, nine in ten under {:.1e}, the widest {:.1e}",
+                gaps.len(),
+                tokens.len(),
+                gaps[gaps.len() / 2],
+                gaps[gaps.len() * 9 / 10],
+                gaps[gaps.len() - 1],
+            );
+        }
+    }
+
     let positions: Vec<usize> = manifest["logits_positions"]
         .as_array()
         .map(|rows| {
@@ -132,27 +212,79 @@ fn main() {
         })
         .unwrap_or_default();
     let reference = floats(&dir.join("logits_plain.bin"));
+    // With PARITY_BATCHED, each recorded position's state comes from its
+    // whole prefix evaluated in batches, as a prompt is, on a fresh state.
+    if std::env::var_os("PARITY_BATCHED").is_some() {
+        let inputs: Vec<Input> = tokens.iter().map(|&id| Input::Token(id)).collect();
+        for &position in positions.iter().filter(|&&p| p < tokens.len()) {
+            let mut state = State::new(&model);
+            hidden[position] = model.steps(&mut state, &inputs[..=position]);
+        }
+        println!("in batches:");
+    }
     let vocab = model.hp.vocab;
     let mut agree = 0;
     let mut checked = 0;
     let mut worst_logit = 0.0f32;
+    // Each distribution's own top two, and how far apart the two
+    // distributions are, in nats.
+    let top_two = |v: &[f32]| {
+        let mut best = (0, f32::NEG_INFINITY);
+        let mut second = f32::NEG_INFINITY;
+        for (i, &x) in v.iter().enumerate() {
+            if x > best.1 {
+                second = best.1;
+                best = (i, x);
+            } else if x > second {
+                second = x;
+            }
+        }
+        (best.0, best.1 - second)
+    };
+    let log_probs = |v: &[f32]| -> Vec<f64> {
+        let top = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = v.iter().map(|&x| f64::from(x - top).exp()).sum();
+        v.iter().map(|&x| f64::from(x - top) - sum.ln()).collect()
+    };
+    let (mut margins, mut divergences) = (Vec::new(), Vec::new());
     for (row, &position) in positions.iter().enumerate() {
         if position >= tokens.len() {
             continue;
         }
         let ours = model.logits(&hidden[position]);
         let theirs = &reference[row * vocab..(row + 1) * vocab];
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .fold((0, f32::NEG_INFINITY), |best, (i, &x)| {
-                    if x > best.1 { (i, x) } else { best }
-                })
-                .0
-        };
+        let ((mine, my_margin), (their, their_margin)) = (top_two(&ours), top_two(theirs));
+        let (p, q) = (log_probs(theirs), log_probs(&ours));
+        let divergence: f64 = p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum();
         checked += 1;
-        agree += usize::from(argmax(&ours) == argmax(theirs));
+        agree += usize::from(mine == their);
+        margins.push(their_margin);
+        divergences.push(divergence);
         worst_logit = worst_logit.max(compare(&ours, theirs).0);
+        if mine != their {
+            // How strongly each side holds its own pick over the other's.
+            println!(
+                "  position {position}: the reference picks {their} by {:.3} over ours ({mine}), \
+                 which is {:.1}% likely to it against {:.1}%; we pick ours by {:.3}; \
+                 its top two are {their_margin:.3} apart, ours {my_margin:.3}; KL {divergence:.4}",
+                theirs[their] - theirs[mine],
+                100.0 * p[mine].exp(),
+                100.0 * p[their].exp(),
+                ours[mine] - ours[their],
+            );
+        }
+    }
+    margins.sort_by(f32::total_cmp);
+    divergences.sort_by(f64::total_cmp);
+    if !margins.is_empty() {
+        println!(
+            "the reference's top two are apart by a median of {:.3}; KL from it, in nats: median {:.5}, \
+             mean {:.5}, largest {:.4}",
+            margins[margins.len() / 2],
+            divergences[divergences.len() / 2],
+            divergences.iter().sum::<f64>() / divergences.len() as f64,
+            divergences[divergences.len() - 1],
+        );
     }
     println!(
         "logits: {agree} of {checked} positions pick the same token; largest difference {worst_logit:.3e}"

@@ -224,7 +224,10 @@ fn content(parts: Vec<Part>) -> Value {
 /// it is exactly one: a capability name and an object of arguments. Anything
 /// else, a cut-off call included, stays text for the shell to deal with.
 fn output(content: &str) -> Output {
-    let text = content.trim();
+    // Only the blanks the answer grammar itself keeps out of an answer's
+    // start: a wider trim would let an answer that the grammar took as
+    // text, for the other blank it opens with, be read as a call.
+    let text = content.trim_matches([' ', '\t', '\n', '\r']);
     if !text.starts_with('{') {
         return Output::Text(text.to_string());
     }

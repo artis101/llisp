@@ -27,7 +27,11 @@
 //!   which changes how many stacks are alive and not which strings match,
 //!   so no mask depends on it.
 
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 /// The reference's `MAX_REPETITION_THRESHOLD`.
 const MAX_REPETITION: u64 = 2000;
@@ -130,9 +134,11 @@ fn is_end_of_sequence(element: Element) -> bool {
 /// `at` gives 0 at and past the end and a NUL in the text ends it.
 struct Parser<'a> {
     src: &'a [u8],
-    /// Names in the order they were first seen. A name's number is its
-    /// place here, whether it was first defined or first referenced.
-    symbols: Vec<(String, u32)>,
+    /// Every name and its number, the reference's `symbol_ids`. A name's
+    /// number is how many names there were when it was first seen, whether
+    /// it was first defined or first referenced. A map, because a grammar
+    /// with long repetitions makes up tens of thousands of names.
+    symbols: HashMap<String, u32>,
     rules: Vec<Vec<Element>>,
 }
 
@@ -141,7 +147,7 @@ impl<'a> Parser<'a> {
         let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
         Parser {
             src: &text[..end],
-            symbols: Vec::new(),
+            symbols: HashMap::new(),
             rules: Vec::new(),
         }
     }
@@ -151,10 +157,7 @@ impl<'a> Parser<'a> {
     }
 
     fn lookup(&self, name: &str) -> Option<u32> {
-        self.symbols
-            .iter()
-            .find(|(known, _)| known == name)
-            .map(|(_, id)| *id)
+        self.symbols.get(name).copied()
     }
 
     /// `get_symbol_id`: the name's number, a new one on first sight.
@@ -163,7 +166,7 @@ impl<'a> Parser<'a> {
             return id;
         }
         let id = self.symbols.len() as u32;
-        self.symbols.push((name.to_string(), id));
+        self.symbols.insert(name.to_string(), id);
         id
     }
 
@@ -174,10 +177,7 @@ impl<'a> Parser<'a> {
     fn generate_symbol_id(&mut self, base: &str) -> u32 {
         let id = self.symbols.len() as u32;
         let name = format!("{base}_{id}");
-        match self.symbols.iter_mut().find(|(known, _)| *known == name) {
-            Some(entry) => entry.1 = id,
-            None => self.symbols.push((name, id)),
-        }
+        self.symbols.insert(name, id);
         id
     }
 
@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
                         let name = self
                             .symbols
                             .iter()
-                            .find(|(_, id)| *id == element.value)
+                            .find(|(_, id)| **id == element.value)
                             .map_or("?", |(name, _)| name.as_str());
                         return syntax(format!("Undefined rule identifier '{name}'"));
                     }
@@ -764,6 +764,13 @@ impl Grammar {
             .lookup(root)
             .ok_or_else(|| GrammarError::NoRoot(root.to_string()))?
             as usize;
+        // The start symbol can be a name that was only referenced, where a
+        // repetition of zero took the reference out again (`a ::= root{0}`):
+        // it has a number and no rule. The reference reads past its rules
+        // there and crashes.
+        if parser.rules.get(root_rule).is_none_or(Vec::is_empty) {
+            return Err(GrammarError::NoRoot(root.to_string()));
+        }
         let rules = parser.rules;
 
         let mut visited = vec![false; rules.len()];
@@ -1579,6 +1586,14 @@ ws ::= [ \t\n]*
             Grammar::parse("start ::= \"a\""),
             Err(GrammarError::NoRoot("root".to_string()))
         );
+        // `root` is a name here but never a rule: `{0}` took it out.
+        for text in ["a ::= root{0}\n", "a ::= \"x\" root{0,0}\n"] {
+            assert_eq!(
+                Grammar::parse(text),
+                Err(GrammarError::NoRoot("root".to_string())),
+                "{text}"
+            );
+        }
         for text in [
             "root ::= root \"a\" | \"b\"",
             "root ::= a\na ::= b \"x\"\nb ::= a | \"y\"",

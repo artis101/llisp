@@ -479,6 +479,7 @@ impl Model {
             trace("ffn_moe_probs", slot, &probs);
             let ids: Vec<f32> = chosen.iter().map(|&e| e as f32).collect();
             trace("ffn_moe_topk", slot, &ids);
+            trace("ffn_moe_ranked", slot, &ranked);
             trace("ffn_moe_weights_scaled", slot, &weights);
         }
 
