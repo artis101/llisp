@@ -17,7 +17,7 @@ pub mod camera;
 
 use std::fmt;
 
-use llisp_caps::Capability;
+use llisp_caps::{Capability, MediaStore, State};
 use llisp_core::MediaHandle;
 use serde::Deserialize;
 use serde_json::Value;
@@ -52,6 +52,8 @@ pub enum ChannelError {
         kind: String,
         why: String,
     },
+    /// The channel could not get the state area it needs.
+    State(String),
     Failed(String),
 }
 
@@ -62,6 +64,7 @@ impl fmt::Display for ChannelError {
             ChannelError::Settings { kind, why } => {
                 write!(f, "channel kind `{kind}`: settings: {why}")
             }
+            ChannelError::State(why) => write!(f, "state: {why}"),
             ChannelError::Failed(why) => write!(f, "channel failed: {why}"),
         }
     }
@@ -87,11 +90,21 @@ pub trait Channel {
 pub const KINDS: [&str; 3] = ["webhook", "timer", "camera"];
 
 /// Build one channel from its own settings, or `Null` when it has none.
-pub fn load(kind: &str, settings: Value) -> Result<Box<dyn Channel>, ChannelError> {
+/// A channel takes from `state` only the areas its capabilities declare.
+pub fn load(kind: &str, settings: Value, state: &State) -> Result<Box<dyn Channel>, ChannelError> {
     match kind {
         "webhook" => Ok(Box::new(Webhook)),
         "timer" => Ok(Box::new(Timer::new(parse(kind, settings)?))),
-        "camera" => Ok(Box::new(camera::Cameras::new(parse(kind, settings)?))),
+        "camera" => {
+            let settings: camera::Settings = parse(kind, settings)?;
+            settings.check().map_err(|why| ChannelError::Settings {
+                kind: kind.to_string(),
+                why,
+            })?;
+            let store =
+                MediaStore::open(state).map_err(|error| ChannelError::State(error.to_string()))?;
+            Ok(Box::new(camera::Cameras::new(settings, store)))
+        }
         _ => Err(ChannelError::UnknownKind(kind.to_string())),
     }
 }
@@ -163,9 +176,17 @@ mod tests {
 
     use super::*;
 
+    fn state(name: &str) -> State {
+        let root =
+            std::env::temp_dir().join(format!("llisp-channels-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        State::open(root).unwrap()
+    }
+
     #[test]
     fn a_timer_reports_a_tick_only_when_one_is_due() {
-        let mut timer = load("timer", json!({ "every_secs": 1800 })).unwrap();
+        let state = state("timer");
+        let mut timer = load("timer", json!({ "every_secs": 1800 }), &state).unwrap();
         assert_eq!(timer.poll(1_000).unwrap().len(), 1);
         assert_eq!(timer.poll(1_010).unwrap().len(), 0);
         assert_eq!(timer.poll(2_800).unwrap().len(), 1);
@@ -173,14 +194,15 @@ mod tests {
 
     #[test]
     fn an_unknown_kind_or_bad_settings_is_refused() {
+        let state = state("kinds");
         assert!(matches!(
-            load("greenhouse", Value::Null),
+            load("greenhouse", Value::Null, &state),
             Err(ChannelError::UnknownKind(_))
         ));
         assert!(matches!(
-            load("timer", json!({ "every": 5 })),
+            load("timer", json!({ "every": 5 }), &state),
             Err(ChannelError::Settings { .. })
         ));
-        assert!(load("webhook", Value::Null).is_ok());
+        assert!(load("webhook", Value::Null, &state).is_ok());
     }
 }

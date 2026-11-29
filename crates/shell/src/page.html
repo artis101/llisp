@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llisp</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1c1b18; --quiet: #6b6860;
+    --line: #e2dfd6; --accent: #1f6f5c; --warn: #a4521b; --bad: #a12b2b;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14140f; --panel: #1d1d17; --ink: #ecebe4; --quiet: #9a978c;
+            --line: #2f2e26; --accent: #6fcdb4; --warn: #e0a06a; --bad: #ef8a8a; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 -apple-system, "Helvetica Neue", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+           padding: 20px 24px 12px; }
+  h1 { font: 600 20px/1 var(--mono); margin: 0; letter-spacing: -0.02em; }
+  h2 { font-size: 12px; font-weight: 600; text-transform: uppercase;
+       letter-spacing: 0.06em; color: var(--quiet); margin: 0 0 10px; }
+  #vitals { color: var(--quiet); font-size: 13px; }
+  #vitals b { color: var(--ink); font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+         background: var(--quiet); margin-right: 6px; }
+  .dot.ok { background: var(--accent); } .dot.bad { background: var(--bad); }
+  main { display: grid; gap: 16px; padding: 8px 24px 32px;
+         grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: start; }
+  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
+  section { background: var(--panel); border: 1px solid var(--line);
+            border-radius: 10px; padding: 16px; min-width: 0; }
+  #chat { display: flex; flex-direction: column; gap: 10px; max-height: 46vh;
+          overflow-y: auto; margin-bottom: 12px; }
+  .msg { padding: 9px 12px; border-radius: 9px; white-space: pre-wrap;
+         overflow-wrap: anywhere; max-width: 92%; }
+  .me { align-self: flex-end; background: var(--accent); color: var(--bg); }
+  .it { align-self: flex-start; border: 1px solid var(--line); }
+  .it.wait { color: var(--quiet); }
+  form { display: flex; gap: 8px; }
+  input, button { font: inherit; border-radius: 8px; border: 1px solid var(--line);
+                  padding: 9px 12px; background: var(--bg); color: var(--ink); }
+  input { flex: 1; min-width: 0; }
+  button { background: var(--accent); color: var(--bg); border-color: transparent;
+           cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #notes { font: 13px/1.55 var(--mono); max-height: 46vh; overflow-y: auto; }
+  #notes div { padding: 3px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  #notes time { color: var(--quiet); }
+  #runs { display: flex; flex-direction: column; gap: 10px; }
+  .run { border-top: 1px solid var(--line); padding-top: 10px; display: grid;
+         grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+  .run:first-child { border-top: 0; padding-top: 0; }
+  .run .what { overflow-wrap: anywhere; }
+  .run .meta { color: var(--quiet); font-size: 12.5px; font-family: var(--mono); }
+  .run .steps { grid-column: 1 / -1; font: 12.5px/1.5 var(--mono); color: var(--quiet);
+                overflow-wrap: anywhere; }
+  .steps .refused, .steps .invalid, .steps .failed, .steps .unavailable { color: var(--warn); }
+  .run img { grid-column: 1 / -1; max-width: 100%; max-height: 240px; border-radius: 6px;
+             border: 1px solid var(--line); }
+  .tag { font: 11.5px var(--mono); padding: 1px 7px; border-radius: 99px;
+         border: 1px solid var(--line); color: var(--quiet); white-space: nowrap; }
+  .tag.finished { color: var(--accent); border-color: var(--accent); }
+  .tag.other { color: var(--warn); border-color: var(--warn); }
+  .empty { color: var(--quiet); }
+  #gate { max-width: 420px; margin: 18vh auto; }
+  #gate p { color: var(--quiet); }
+  .wide { grid-column: 1 / -1; }
+</style>
+</head>
+<body>
+<div id="gate" hidden>
+  <section>
+    <h1>llisp</h1>
+    <p>This device answers to its owner. Enter the device token.</p>
+    <form id="gate-form"><input id="token" type="password" autocomplete="off" aria-label="Device token" required><button>Open</button></form>
+    <p id="gate-error" role="alert"></p>
+  </section>
+</div>
+
+<div id="app" hidden>
+  <header>
+    <h1>llisp</h1>
+    <div id="vitals" aria-live="polite"><span class="dot"></span>connecting</div>
+  </header>
+  <main>
+    <section>
+      <h2>Ask</h2>
+      <div id="chat" aria-live="polite"><div class="empty">Ask it something. It decides what to look at.</div></div>
+      <form id="ask"><input id="question" autocomplete="off" aria-label="Your question" placeholder="What happened overnight?" required><button>Send</button></form>
+    </section>
+    <section>
+      <h2>Notes</h2>
+      <div id="notes"><div class="empty">No notes yet.</div></div>
+    </section>
+    <section class="wide">
+      <h2>Recent runs</h2>
+      <div id="runs"><div class="empty">Nothing has run yet.</div></div>
+    </section>
+  </main>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = localStorage.getItem("llisp-token") || "";
+const images = new Map();
+
+async function api(path, options = {}) {
+  const response = await fetch(path, { ...options,
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" } });
+  if (response.status === 401) { showGate("That token was not accepted."); throw new Error("unauthorized"); }
+  return response;
+}
+function showGate(message) {
+  $("app").hidden = true; $("gate").hidden = false; $("gate-error").textContent = message || "";
+}
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function ago(seconds) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
+  if (s < 90) return s + " s ago";
+  if (s < 5400) return Math.round(s / 60) + " min ago";
+  return Math.round(s / 3600) + " h ago";
+}
+
+async function refreshVitals() {
+  try {
+    const m = await (await api("/metrics")).json();
+    const used = m.context_len ? Math.round(100 * m.context_tokens / m.context_len) : 0;
+    $("vitals").replaceChildren(
+      el("span", "dot " + (m.ready ? "ok" : "bad")),
+      document.createTextNode((m.ready ? "ready" : "warming up") + " · "),
+      el("b", "", m.model || "no model"), document.createTextNode(" on " + (m.engine || "?") + " · "),
+      el("b", "", m.tokens_per_second ? m.tokens_per_second.toFixed(1) + " tok/s" : "idle"),
+      document.createTextNode(" · queue " + m.queue_depth + " · context " + used + "% · "
+        + m.messages_handled + " handled"
+        + (m.last_error ? " · last error: " + m.last_error : "")));
+  } catch (error) {
+    if (error.message !== "unauthorized")
+      $("vitals").replaceChildren(el("span", "dot bad"), document.createTextNode("not reachable"));
+  }
+}
+
+async function refreshNotes() {
+  const { lines } = await (await api("/notes")).json();
+  if (!lines.length) return;
+  $("notes").replaceChildren(...lines.slice().reverse().map((line) => {
+    const row = el("div");
+    const match = line.match(/^(\d{4}-\d\d-\d\d \d\d:\d\dZ) (.*)$/);
+    if (match) { row.append(el("time", "", match[1] + "  "), document.createTextNode(match[2])); }
+    else row.textContent = line;
+    return row;
+  }));
+}
+
+async function thumbnail(id) {
+  if (!images.has(id)) {
+    const blob = await (await api("/media/" + id)).blob();
+    images.set(id, URL.createObjectURL(blob));
+  }
+  return images.get(id);
+}
+
+async function refreshRuns() {
+  const { records } = await (await api("/runs?limit=400")).json();
+  const runs = new Map();
+  for (const r of records) {
+    if (!runs.has(r.run)) runs.set(r.run, { id: r.run, steps: [], media: [] });
+    const run = runs.get(r.run);
+    if (r.record === "run_started") Object.assign(run, { at: r.at, trigger: r.trigger, policy: r.policy });
+    if (r.record === "result") { run.steps.push([r.capability, r.status]); run.media.push(...r.media); }
+    if (r.record === "run_ended") Object.assign(run, { outcome: r.outcome, turns: r.turns, limit: r.limit, why: r.why });
+  }
+  const latest = [...runs.values()].filter((run) => run.at).reverse().slice(0, 12);
+  if (!latest.length) return;
+  const nodes = [];
+  for (const run of latest) {
+    const node = el("div", "run");
+    node.append(el("div", "what", run.trigger + " under " + run.policy));
+    const tag = el("span", "tag " + (run.outcome === "finished" ? "finished" : "other"),
+      run.outcome ? run.outcome.replace("_", " ") + (run.limit ? ": " + run.limit : "") : "running");
+    node.append(tag);
+    const steps = el("div", "steps");
+    steps.append(el("span", "meta", run.id + " · " + ago(run.at) + (run.turns !== undefined ? " · " + run.turns + " turns" : "")));
+    for (const [capability, status] of run.steps) {
+      steps.append(document.createTextNode("  →  "), el("span", status, capability + (status === "ok" ? "" : " (" + status + ")")));
+    }
+    if (run.why) steps.append(document.createTextNode("  ·  " + run.why));
+    node.append(steps);
+    for (const id of run.media.slice(0, 2)) {
+      const image = el("img"); image.alt = "Frame taken during " + run.id;
+      thumbnail(id).then((url) => { image.src = url; }).catch(() => image.remove());
+      node.append(image);
+    }
+    nodes.push(node);
+  }
+  $("runs").replaceChildren(...nodes);
+}
+
+async function refresh() {
+  await refreshVitals();
+  await Promise.allSettled([refreshNotes(), refreshRuns()]);
+}
+
+$("ask").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("question").value.trim();
+  if (!text) return;
+  const chat = $("chat");
+  chat.querySelector(".empty")?.remove();
+  chat.append(el("div", "msg me", text));
+  const reply = el("div", "msg it wait", "thinking…");
+  chat.append(reply); chat.scrollTop = chat.scrollHeight;
+  $("question").value = "";
+  try {
+    const { id } = await (await api("/messages", { method: "POST", body: JSON.stringify({ text }) })).json();
+    for (;;) {
+      await new Promise((done) => setTimeout(done, 1200));
+      const message = await (await api("/messages/" + id)).json();
+      if (message.status !== "done") continue;
+      reply.classList.remove("wait");
+      reply.textContent = message.text
+        || "(no answer: " + message.outcome.replace("_", " ") + (message.why ? ", " + message.why : "") + ")";
+      break;
+    }
+  } catch (error) {
+    reply.textContent = "That did not go through: " + error.message;
+  }
+  chat.scrollTop = chat.scrollHeight;
+  refresh();
+});
+
+$("gate-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  token = $("token").value.trim();
+  localStorage.setItem("llisp-token", token);
+  start();
+});
+
+async function start() {
+  $("gate").hidden = true; $("app").hidden = false;
+  await refresh();
+}
+if (token) { start(); setInterval(() => { if (!$("app").hidden) refresh(); }, 8000); }
+else { showGate(""); setInterval(() => { if (!$("app").hidden) refresh(); }, 8000); }
+</script>
+</body>
+</html>

@@ -1,12 +1,13 @@
 //! The operator's command line. It reads and checks; it does not drive the
 //! shell. The only way to use the system is to send it a message.
 
-use std::{error::Error, fs, process::ExitCode};
+use std::{error::Error, fs, process::ExitCode, time::Duration};
 
 use llisp::{
     Config, Shell,
     api::ROUTES,
     config::{EngineConfig, Wake},
+    server::Server,
 };
 use llisp_channels::Signal;
 use llisp_core::ToolCall;
@@ -19,8 +20,11 @@ const USAGE: &str = "\
 llisp: the agent harness for an edge device
 
   llisp check [config]   load the config and report what the shell would run
+  llisp serve [config]   run the shell: take messages, run them, serve the API
   llisp demo  [config]   push two messages through the whole path, scripted
-  llisp eval             list the evaluation suites
+  llisp eval [suite]     list the evaluation suites, or run one on this device
+  llisp eval model-tensors <path-to.gguf>
+                         check the kernels on a model file's own tensors
 
 The config defaults to config/llisp.json.";
 
@@ -29,14 +33,9 @@ fn main() -> ExitCode {
     let config = args.get(1).map_or("config/llisp.json", String::as_str);
     let result = match args.first().map(String::as_str) {
         Some("check") => check(config),
+        Some("serve") => serve(config),
         Some("demo") => demo(config),
-        Some("eval") => {
-            for suite in Suite::ALL {
-                println!("{:<20} {}", suite.name(), suite.answers());
-            }
-            println!("\nNo suite runs yet.");
-            Ok(())
-        }
+        Some("eval") => eval(args.get(1).map(String::as_str)),
         _ => {
             println!("{USAGE}");
             Ok(())
@@ -51,18 +50,132 @@ fn main() -> ExitCode {
     }
 }
 
-fn engine(config: &Config) -> Box<dyn Engine> {
-    match &config.engine {
+fn engine(config: &Config) -> Result<Box<dyn Engine>, Box<dyn Error>> {
+    Ok(match &config.engine {
         EngineConfig::Mock => Box::new(MockEngine::new([])),
-        EngineConfig::Remote { base_url, .. } => Box::new(RemoteEngine::new(base_url)),
-        EngineConfig::Edge { .. } => Box::new(EdgeRuntime::for_this_device()),
+        // The engine reads frames from the media store by handle.
+        EngineConfig::Remote { base_url, .. } => {
+            Box::new(RemoteEngine::new(base_url).with_media_dir(config.state_dir.join("media")))
+        }
+        EngineConfig::Edge { .. } => Box::new(EdgeRuntime::for_this_device()?),
+    })
+}
+
+/// List the suites, or run one on this device and print its report.
+fn eval(suite: Option<&str>) -> Result<(), Box<dyn Error>> {
+    match suite {
+        None => {
+            for suite in Suite::ALL {
+                println!("{:<20} {}", suite.name(), suite.answers());
+            }
+            println!("\nRuns today: kernel-correctness, and model-tensors <path-to.gguf>.");
+            Ok(())
+        }
+        Some("model-tensors") => {
+            // `main` hands over the suite's name only; the file comes after.
+            let path = std::env::args()
+                .nth(3)
+                .ok_or("usage: llisp eval model-tensors <path-to.gguf>")?;
+            let mut device = llisp_runtime::device::for_this_device()?;
+            let report = llisp_eval::model::run(
+                device.as_mut(),
+                env!("CARGO_PKG_VERSION"),
+                std::path::Path::new(&path),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.passed {
+                Ok(())
+            } else {
+                Err("model tensors failed".into())
+            }
+        }
+        Some("kernel-correctness") => {
+            let mut device = llisp_runtime::device::for_this_device()?;
+            let report = llisp_eval::kernels::run(device.as_mut(), env!("CARGO_PKG_VERSION"));
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.passed {
+                Ok(())
+            } else {
+                Err("kernel correctness failed".into())
+            }
+        }
+        Some(other) => Err(format!("suite `{other}` does not run yet").into()),
     }
+}
+
+/// Run the shell until it is stopped: serve the API, pump the channels and
+/// let the model take one message at a time.
+fn serve(path: &str) -> Result<(), Box<dyn Error>> {
+    let config = Config::read(path)?;
+    let api = config
+        .api
+        .clone()
+        .ok_or("the config has no `api` section, so there is nothing to serve")?;
+    let token = config.api_token()?;
+    let state_dir = config.state_dir.clone();
+    let engine = engine(&config)?;
+    let mut shell = Shell::load(config, engine)?;
+
+    let server = Server {
+        ingress: shell.ingress(),
+        token,
+        state_dir,
+    };
+    server.start(&api.listen)?;
+    log(&format!("listening on {}", api.listen));
+
+    // Not ready until the prefix is warm. An engine that is still starting
+    // is waited for, not given up on.
+    let mut wait = 1;
+    while let Err(error) = shell.warm() {
+        log(&format!("engine not ready: {error}"));
+        std::thread::sleep(Duration::from_secs(wait));
+        wait = (wait * 2).min(30);
+    }
+    log("ready");
+
+    let mut backoff = 0;
+    loop {
+        if let Err(error) = shell.pump() {
+            log(&format!("channels: {error}"));
+        }
+        match shell.step() {
+            Ok(Some(id)) => {
+                backoff = 0;
+                let outcome = shell.answer(id).map(|answer| answer.outcome);
+                log(&format!("{id}: {outcome:?}"));
+            }
+            Ok(None) => {
+                backoff = 0;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            // The message is back in the queue. Wait longer each time, so a
+            // dead engine is not hammered and the log is not flooded. While
+            // the engine does not answer at all, nothing is taken from the
+            // queue: an outage must not use up a message's attempts.
+            Err(error) => {
+                backoff = (backoff * 2 + 1).min(60);
+                log(&format!("run failed, retrying in {backoff} s: {error}"));
+                std::thread::sleep(Duration::from_secs(backoff));
+                let mut wait = 1;
+                while !shell.engine_answers() {
+                    log("engine not answering; waiting");
+                    std::thread::sleep(Duration::from_secs(wait));
+                    wait = (wait * 2).min(30);
+                }
+            }
+        }
+    }
+}
+
+fn log(line: &str) {
+    eprintln!("{} {line}", llisp_core::timestamp(llisp_core::now()));
 }
 
 /// Load everything the way the shell would at start, and say what it found.
 fn check(path: &str) -> Result<(), Box<dyn Error>> {
     let config = Config::read(path)?;
-    let engine = engine(&config);
+    let engine = engine(&config)?;
     let mut shell = Shell::load(config, engine)?;
     report(&mut shell);
     println!("\nReady.");
@@ -118,7 +231,7 @@ fn report(shell: &mut Shell) {
         );
     }
 
-    println!("\napi (not listening yet)");
+    println!("\napi (`llisp serve` listens)");
     for route in ROUTES {
         println!("  {:<5}{:<28} {}", route.method, route.path, route.does);
     }

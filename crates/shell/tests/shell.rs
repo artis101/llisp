@@ -64,10 +64,10 @@ fn an_event_and_a_question_go_through_the_whole_path() {
     assert_eq!(shell.context().segments().len(), with_conversation);
     assert_eq!(shell.step().unwrap(), None);
 
-    assert_eq!(
-        fs::read_to_string(state.join("notes/notes.md")).unwrap(),
-        "20:14 front-door: courier\n"
-    );
+    // The shell stamps the note; the model did not supply the time.
+    let notes = fs::read_to_string(state.join("notes/notes.md")).unwrap();
+    assert!(notes.ends_with("Z 20:14 front-door: courier\n"), "{notes}");
+    assert_eq!(notes.lines().count(), 1);
     // Every run has a complete record: a start, its turns and results, an end.
     let run = shell.audit().run(&answer.run).unwrap();
     assert!(matches!(run[0].event, Event::RunStarted { .. }));
@@ -320,4 +320,73 @@ fn a_channel_that_polls_is_pumped_into_the_queue() {
     assert_eq!(shell.pump().unwrap().len(), 1);
     assert_eq!(shell.pump().unwrap().len(), 0);
     assert_eq!(shell.queue_depth(), 1);
+}
+
+#[test]
+fn a_question_with_no_answer_is_not_kept_as_the_conversation() {
+    // The first question runs out of turns; the second is answered. The
+    // first must not sit in the context for the second to run into.
+    let mut config = config("unanswered");
+    config.policies[0].limits.turns = 1;
+    let engine = MockEngine::new([
+        call("camera.list", json!({})),
+        Output::Text("Hello.".to_string()),
+    ]);
+    let mut shell = Shell::load(config, Box::new(engine)).unwrap();
+    let prefix_only = shell.context().segments().len();
+
+    let first = shell.ask("List the cameras.").unwrap();
+    shell.step().unwrap();
+    assert_eq!(shell.answer(first).unwrap().text, None);
+    assert_eq!(shell.context().segments().len(), prefix_only);
+
+    let second = shell.ask("Hello?").unwrap();
+    shell.step().unwrap();
+    assert_eq!(
+        shell.answer(second).unwrap().text.as_deref(),
+        Some("Hello.")
+    );
+    // Header, question, answer.
+    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+}
+
+#[test]
+fn an_image_is_refused_once_the_run_holds_its_limit() {
+    let mut config = config("images-limit");
+    config.policies[0].limits.images = 0;
+    let engine = MockEngine::new([
+        call("camera.snapshot", json!({ "camera": "front-door" })),
+        Output::Text("I may not look.".to_string()),
+    ]);
+    let mut shell = Shell::load(config, Box::new(engine)).unwrap();
+    let id = shell.ask("Look at the door.").unwrap();
+    shell.step().unwrap();
+    let answer = shell.answer(id).unwrap();
+    assert_eq!(answer.text.as_deref(), Some("I may not look."));
+    let run = shell.audit().run(&answer.run).unwrap();
+    assert!(run.iter().any(|record| matches!(
+        &record.event,
+        Event::Result { status: Status::Refused, capability, media, .. }
+            if capability == "camera.snapshot" && media.is_empty()
+    )));
+}
+
+#[test]
+fn an_answer_recorded_before_a_crash_is_not_run_again() {
+    let config = config("answered");
+    let state = config.state_dir.clone();
+    let engine = MockEngine::new([Output::Text("Hello.".to_string())]);
+    let mut shell = Shell::load(config.clone(), Box::new(engine)).unwrap();
+    let id = shell.ask("Hello?").unwrap();
+    let queued = fs::read(state.join("queue.json")).unwrap();
+    shell.step().unwrap();
+    drop(shell);
+    // As if the shell died after recording the answer and before the
+    // message left the queue.
+    fs::write(state.join("queue.json"), queued).unwrap();
+
+    let mut shell = Shell::load(config, Box::new(MockEngine::new([]))).unwrap();
+    assert_eq!(shell.queue_depth(), 0);
+    assert_eq!(shell.step().unwrap(), None);
+    assert_eq!(shell.answer(id).unwrap().text.as_deref(), Some("Hello."));
 }

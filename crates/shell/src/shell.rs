@@ -2,19 +2,47 @@ use std::{collections::BTreeMap, fs};
 
 use llisp_audit::{AuditLog, Event, Outcome, Prefix};
 use llisp_caps::{Area, Host, Prompt, State};
-use llisp_channels::Channel;
-use llisp_core::{Effect, MessageId, Policy};
+use llisp_channels::{Channel, Signal};
+use llisp_core::{Effect, MessageId, Policy, now};
 use llisp_engine::{Description, Engine, Optional, Role, Segment};
 use llisp_queue::Queue;
 
-use crate::{Config, Context, Error};
+use crate::{
+    Config, Context, Error,
+    config::Wake,
+    ingress::{Answer, Ingress, Route},
+};
 
-/// What a message came to, fetched by its id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Answer {
-    pub run: String,
-    pub outcome: Outcome,
-    pub text: Option<String>,
+/// How the model calls a capability. The grammar enforces the shape where
+/// the engine has one; this tells the model what the shape is for.
+const CALLING: &str = "\nTo call a capability, reply with exactly one JSON object and nothing else: \
+{\"capability\":\"<name>\",\"args\":{...}}, where args holds the arguments by name, \
+or {} when there are none. Its result arrives as the next message. \
+When you have what you need, reply in plain text.\n";
+
+/// A capability's arguments as the model should read them: `camera: string`
+/// or `last?: integer`, not a JSON Schema it might copy back as arguments.
+fn signature(schema: &serde_json::Value) -> String {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+        .unwrap_or_default();
+    let Some(properties) = schema["properties"].as_object() else {
+        return String::new();
+    };
+    properties
+        .iter()
+        .map(|(name, property)| {
+            let optional = if required.contains(&name.as_str()) {
+                ""
+            } else {
+                "?"
+            };
+            let kind = property["type"].as_str().unwrap_or("any");
+            format!("{name}{optional}: {kind}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The one process. It owns all state; the engine and the capabilities are
@@ -25,17 +53,16 @@ pub struct Shell {
     pub(crate) host: Host,
     /// Channels by name. The shell does not know what kind each one is.
     pub(crate) channels: BTreeMap<String, Box<dyn Channel>>,
-    pub(crate) queue: Queue,
+    /// Everything other threads may reach: the queue, answers and logs.
+    pub(crate) ingress: Ingress,
     pub(crate) audit: AuditLog,
     pub(crate) policies: BTreeMap<String, Policy>,
     pub(crate) prompt: Prompt,
     /// How the warm prefix came to be, for every run's record.
     pub(crate) prefix: Prefix,
     pub(crate) context: Context,
-    /// The event log, as ingress writes it and as wake rules read it.
-    pub(crate) events: Area,
-    pub(crate) events_seen: Area,
-    pub(crate) answers: BTreeMap<MessageId, Answer>,
+    /// Tokens the engine last counted in the context, images included.
+    pub(crate) context_tokens: u32,
 }
 
 impl Shell {
@@ -66,7 +93,7 @@ impl Shell {
         let mut channels = BTreeMap::new();
         for channel in &config.channels {
             let settings = config.channel_settings(channel)?;
-            let mut loaded = llisp_channels::load(&channel.kind, settings)
+            let mut loaded = llisp_channels::load(&channel.kind, settings, &state)
                 .map_err(|error| Error::Channel(format!("`{}`: {error}", channel.name)))?;
             for capability in loaded.capabilities() {
                 host.register(capability)?;
@@ -122,10 +149,13 @@ impl Shell {
         prefix.push_str("\n\nCapabilities:\n");
         for spec in host.specs() {
             prefix.push_str(&format!(
-                "- {}: {} args={}\n",
-                spec.id.name, spec.summary, spec.args
+                "- {}({}): {}\n",
+                spec.id.name,
+                signature(&spec.args),
+                spec.summary
             ));
         }
+        prefix.push_str(CALLING);
         let context = Context::new(vec![Segment::new(Role::Prefix, prefix)]);
         let prefix_key = format!("{}-{}", model.name, prompt.hash());
         // Saved once here. It is restored only when the context has to be
@@ -155,10 +185,28 @@ impl Shell {
             )?;
         }
 
-        Ok(Shell {
-            events: grant(&Effect::Append("events".to_string()))?,
-            events_seen: grant(&Effect::Read("events".to_string()))?,
+        let route = |policy: &str, wake| Route {
+            policy: policy.to_string(),
+            priority: policies[policy].priority,
+            wake,
+        };
+        let ingress = Ingress::new(
+            route(&config.ask_policy, Wake::Always),
+            config
+                .channels
+                .iter()
+                .map(|channel| (channel.name.clone(), route(&channel.policy, channel.wake)))
+                .collect(),
             queue,
+            audit.clone(),
+            grant(&Effect::Append("events".to_string()))?,
+            grant(&Effect::Read("events".to_string()))?,
+            Some(config.state_dir.join("answers.jsonl")),
+        )?;
+        ingress.describe(&engine.describe());
+
+        Ok(Shell {
+            ingress,
             audit,
             config,
             engine,
@@ -168,13 +216,47 @@ impl Shell {
             prompt,
             prefix,
             context,
-            answers: BTreeMap::new(),
+            context_tokens: 0,
         })
     }
 
+    /// The part of the shell other threads may hold: submit, and read
+    /// answers and logs, while the model is busy.
+    pub fn ingress(&self) -> Ingress {
+        self.ingress.clone()
+    }
+
+    /// The owner asks something. Returns at once with an id.
+    pub fn ask(&mut self, text: &str) -> Result<MessageId, Error> {
+        self.ingress.ask(text)
+    }
+
+    /// Something arrived on a channel; see [`Ingress::arrive`].
+    pub fn arrive(&mut self, channel: &str, signal: Signal) -> Result<Option<MessageId>, Error> {
+        self.ingress.arrive(channel, signal)
+    }
+
+    /// Ask every channel what has arrived since the last call, and take it
+    /// all in. Returns the messages that were queued.
+    pub fn pump(&mut self) -> Result<Vec<MessageId>, Error> {
+        let now = now();
+        let mut arrived = Vec::new();
+        for (name, channel) in &mut self.channels {
+            let signals = channel
+                .poll(now)
+                .map_err(|error| Error::Channel(format!("`{name}`: {error}")))?;
+            arrived.extend(signals.into_iter().map(|signal| (name.clone(), signal)));
+        }
+        let mut queued = Vec::new();
+        for (name, signal) in arrived {
+            queued.extend(self.ingress.arrive(&name, signal)?);
+        }
+        Ok(queued)
+    }
+
     /// The answer to a message, once its run has ended.
-    pub fn answer(&self, id: MessageId) -> Option<&Answer> {
-        self.answers.get(&id)
+    pub fn answer(&self, id: MessageId) -> Option<Answer> {
+        self.ingress.answer(id)
     }
 
     pub fn host(&self) -> &Host {
@@ -211,7 +293,7 @@ impl Shell {
     }
 
     pub fn queue_depth(&self) -> usize {
-        self.queue.depth()
+        self.ingress.queue_depth()
     }
 
     /// Segments in the one context right now.

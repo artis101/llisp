@@ -6,6 +6,7 @@
 
 mod host;
 pub mod mcp;
+mod media;
 mod prompt;
 mod schema;
 mod state;
@@ -16,6 +17,7 @@ use llisp_core::{CapabilitySpec, MediaHandle};
 use serde_json::Value;
 
 pub use host::{CallError, Host, LoadError, Refusal};
+pub use media::MediaStore;
 pub use prompt::Prompt;
 pub use state::{Area, AreaError, State};
 

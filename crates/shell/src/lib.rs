@@ -20,6 +20,7 @@ pub mod config;
 mod context;
 mod ingress;
 mod run;
+pub mod server;
 mod shell;
 
 use std::{fmt, io};
@@ -29,7 +30,8 @@ use llisp_engine::EngineError;
 
 pub use config::Config;
 pub use context::Context;
-pub use shell::{Answer, Shell};
+pub use ingress::{Answer, Ingress, Status, Vitals};
+pub use shell::Shell;
 
 #[derive(Debug)]
 pub enum Error {

@@ -39,6 +39,8 @@ pub enum Refusal {
     /// the same whether or not the capability exists.
     NotInPolicy(String),
     ToolCallLimit(u32),
+    /// The run already holds as many images as its policy allows.
+    ImageLimit(u32),
     /// A person has to confirm this effect first.
     NeedsConfirmation(Effect),
 }
@@ -48,6 +50,10 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::NotInPolicy(name) => write!(f, "`{name}` is not available to this message"),
             Refusal::ToolCallLimit(limit) => write!(f, "this message is limited to {limit} calls"),
+            Refusal::ImageLimit(limit) => write!(
+                f,
+                "this message is limited to {limit} images; answer with the ones you have"
+            ),
             Refusal::NeedsConfirmation(effect) => {
                 write!(f, "a person must confirm `{effect}` first")
             }
@@ -151,8 +157,14 @@ impl Host {
         if usage.tool_calls >= policy.limits.tool_calls {
             return refuse(Refusal::ToolCallLimit(policy.limits.tool_calls));
         }
-        usage.tool_calls += 1;
+        // A capability that returns images is refused once the run holds
+        // its limit, before another frame is taken, so the model can still
+        // answer with what it has.
         let spec = capability.spec();
+        if spec.cost.image_tokens > 0 && usage.images >= policy.limits.images {
+            return refuse(Refusal::ImageLimit(policy.limits.images));
+        }
+        usage.tool_calls += 1;
         if let Some(effect) = spec.effects.iter().find(|e| policy.confirm.contains(e)) {
             return refuse(Refusal::NeedsConfirmation(effect.clone()));
         }

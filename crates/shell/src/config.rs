@@ -28,9 +28,22 @@ pub struct Config {
     /// The sources information arrives from.
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
+    /// The shell's own API. Without it nothing listens.
+    #[serde(default)]
+    pub api: Option<ApiConfig>,
     /// The directory this config was read from.
     #[serde(skip)]
     pub dir: PathBuf,
+}
+
+/// Where the API listens and where its token is kept. The token is a file
+/// of its own so a config can be shared, or published, without it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApiConfig {
+    /// Address and port, such as `127.0.0.1:8080`.
+    pub listen: String,
+    /// A file holding the device token. Nothing is served without one.
+    pub token_file: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +114,9 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
         config.state_dir = base.join(&config.state_dir);
         config.prompt = base.join(&config.prompt);
+        if let Some(api) = &mut config.api {
+            api.token_file = base.join(&api.token_file);
+        }
         config.dir = base.to_path_buf();
         Ok(config)
     }
@@ -129,6 +145,23 @@ impl Config {
             }
             Err(error) => Err(Error::Config(format!("{}: {error}", path.display()))),
         }
+    }
+
+    /// The device token, read from its file.
+    pub fn api_token(&self) -> Result<String, Error> {
+        let api = self
+            .api
+            .as_ref()
+            .ok_or_else(|| Error::Config("no `api` section".to_string()))?;
+        let token = fs::read_to_string(&api.token_file)
+            .map_err(|error| Error::Config(format!("{}: {error}", api.token_file.display())))?;
+        let token = token.trim().to_string();
+        if token.len() < 16 {
+            return Err(Error::Config(
+                "the device token must be at least 16 characters".to_string(),
+            ));
+        }
+        Ok(token)
     }
 
     pub fn channel(&self, name: &str) -> Option<&ChannelConfig> {

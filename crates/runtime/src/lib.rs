@@ -5,15 +5,19 @@
 //! stay in device memory shared with the CPU, and the kernels in `kernels/`
 //! (Metal shaders, CUDA C++) are compiled at build time and called through
 //! a [`DeviceLayer`]. Nothing here runs a model yet: this is step 5 of the
-//! build plan, and model parity is its first gate.
+//! build plan, and model parity is its first gate. What exists is the Metal
+//! device layer with its first kernel, checked by the kernel-correctness
+//! suite in `llisp-eval`.
 
 pub mod device;
 pub mod gguf;
 pub mod memory;
+#[cfg(target_os = "macos")]
+pub mod metal;
 
 use llisp_engine::{Description, Engine, EngineError, GenerateRequest, ModelRef, Result, Turn};
 
-pub use device::{Buffer, DeviceLayer};
+pub use device::{Buffer, DeviceLayer, WeightFormat};
 
 pub struct EdgeRuntime {
     device: Box<dyn DeviceLayer>,
@@ -30,13 +34,9 @@ impl EdgeRuntime {
         }
     }
 
-    /// The device layer for the machine this was built for.
-    pub fn for_this_device() -> Self {
-        #[cfg(target_os = "macos")]
-        let device = Box::new(device::metal::Metal);
-        #[cfg(not(target_os = "macos"))]
-        let device = Box::new(device::cuda::Cuda);
-        EdgeRuntime::new(device)
+    /// The runtime on the device layer this machine has.
+    pub fn for_this_device() -> Result<Self> {
+        Ok(EdgeRuntime::new(device::for_this_device()?))
     }
 }
 

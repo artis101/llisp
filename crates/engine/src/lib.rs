@@ -4,9 +4,10 @@
 //! optional operation: an engine that has one returns it from the matching
 //! accessor, and for one that does not the shell takes the fallback listed in
 //! [`Optional::fallback`]. The edge runtime implements all of them; a remote
-//! endpoint implements none.
+//! llama-server has grammar decoding and, with a projector, image input.
 
 mod grammar;
+mod http;
 mod mock;
 mod optional;
 mod remote;
@@ -31,6 +32,10 @@ pub enum EngineError {
     NotLoaded,
     NotImplemented(&'static str),
     Backend(String),
+    /// The engine is not there to ask: it cannot be reached, it broke the
+    /// connection, or it answered that it failed. The request may be fine,
+    /// so trying it again later is the right thing to do.
+    Unavailable(String),
 }
 
 impl fmt::Display for EngineError {
@@ -39,6 +44,7 @@ impl fmt::Display for EngineError {
             EngineError::NotLoaded => write!(f, "no model is loaded"),
             EngineError::NotImplemented(what) => write!(f, "not implemented yet: {what}"),
             EngineError::Backend(why) => write!(f, "engine failed: {why}"),
+            EngineError::Unavailable(why) => write!(f, "engine unavailable: {why}"),
         }
     }
 }

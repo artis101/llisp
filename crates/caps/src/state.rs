@@ -76,6 +76,15 @@ impl Area {
         Ok(fs::read_to_string(file)?)
     }
 
+    /// Read a file that is not text, such as a stored image.
+    pub fn read_bytes(&self, name: &str) -> Result<Vec<u8>, AreaError> {
+        let file = self.file(name)?;
+        if self.mode == Mode::Append {
+            return Err(AreaError::NotAllowed("read"));
+        }
+        Ok(fs::read(file)?)
+    }
+
     /// Append one line. The line cannot contain a line break, so one call
     /// cannot forge a second record.
     pub fn append_line(&self, name: &str, line: &str) -> Result<(), AreaError> {

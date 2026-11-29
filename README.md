@@ -8,19 +8,61 @@ Agents never get a command line. They get typed capabilities with declared
 effects, and the shell decides what each run may touch. The full design is in
 [the spec](docs/llisp%20—%20spec.md).
 
-This repository is a skeleton: the boundaries are real and one thin path runs
-through all of them, with a scripted engine where the model will be.
+## What works today
+
+A minimal version runs end to end on an Apple silicon Mac with a real model:
+
+- You ask a question over HTTP, or from the built-in page, and get an answer
+  from the model. Submitting returns an id at once; the answer comes later.
+- The model decides what to call. Its calls are decoded under a grammar built
+  from the message's policy, and the capability host checks every one.
+- It can take a frame from a camera, look at it, and keep notes. The shell
+  stamps each note with the time; the model does not supply it.
+- A timer wakes it to look at each camera and note what is there.
+- Every run leaves a complete audit record, and a restart loses nothing.
+
+Inference goes through llama.cpp's `llama-server` for now, behind the engine
+interface. The project's own runtime is under way: it reads GGUF files, and
+its four Metal kernels pass the correctness suite on generated data and on
+the real weights of Inkling 2 Mini's expert layers. They decode 37.6% of that
+file's bytes. None of it runs a model yet.
+
+## Run it
+
+Without a model, with a scripted engine:
 
 ```bash
 cargo run -- demo
 ```
 
 ```bash
-cargo run -- check
+cargo test --workspace
+```
+
+With a model, start a `llama-server` with a GGUF model and its projector,
+point `engine` in the config at it, put a token of at least 16 characters in
+`config/token`, then:
+
+```bash
+cargo run --release -- serve
+```
+
+The page is at the address in the config's `api.listen`. To check a running
+shell from outside:
+
+```bash
+scripts/acceptance.sh http://127.0.0.1:8080 config/token
+```
+
+To check the Metal kernels on this machine, on generated data and then on a
+real model file's own weights:
+
+```bash
+cargo run --release -- eval kernel-correctness
 ```
 
 ```bash
-cargo test --workspace
+cargo run --release -- eval model-tensors path/to/model.gguf
 ```
 
 ## How a message flows
@@ -59,11 +101,11 @@ config:
   greenhouse. A channel reports signals, which become messages, and may offer
   capabilities for looking into it, such as taking a frame. Its settings,
   stream URLs included, are its own file.
-- **Plugins** add capabilities, such as `notes.append`.
-- **Media** is hardware encode and decode. Edge devices have it and it should
-  be used, but which accelerator is a fact about the platform, so it sits
-  behind one trait with a backend per platform. A channel that handles frames
-  is given the backend and never names a device.
+- **Plugins** add capabilities, such as `notes.append` and `notes.read`.
+- **Media** is getting a picture out of a source on the device's own
+  accelerators. Which accelerator is a fact about the platform, so it sits
+  behind one trait. A channel that handles frames is given the backend and
+  never names a device.
 
 ## Layout
 
@@ -71,28 +113,32 @@ config:
 crates/
   core/      the vocabulary: Message, Policy, Limits, Effect, CapabilitySpec
   engine/    the Engine trait: 4 required operations, 7 optional ones with
-             a fallback each; a scripted mock and a remote stub
-  runtime/   the project's own edge runtime: device layer, memory planner,
-             GGUF types; kernels/ is where Metal and CUDA code will live
+             a fallback each; a remote engine for llama-server, a scripted mock
+  runtime/   the project's own edge runtime: the Metal device layer and its
+             kernels, the GGUF reader, memory planner; kernels/ holds shaders
   caps/      the capability host: registry, the policy check on every call,
-             state areas, load checks, MCP manifests
+             state areas, the media store, load checks, MCP manifests
   plugins/   capabilities outside the core, loaded by name: notes
   channels/  sources information arrives from: webhook, timer, camera
-  media/     hardware encode and decode, one backend per platform
+  media/     one frame from a source, one backend per platform
   queue/     the one durable priority queue
   audit/     the append-only JSONL record of every run
-  eval/      the evaluation suites, by name
-  shell/     the binary: config, ingress, the one context, the run loop
+  eval/      the evaluation suites; kernel correctness and model tensors
+             run, against CPU references ported from ggml
+  shell/     the binary: config, ingress, the one context, the run loop,
+             the API server and its page
 config/
-  llisp.json engine, policies, and the names of plugins and channels
-  channels/  one settings file per channel; cameras.json holds the stream URLs
+  llisp.json engine, API, policies, and the names of plugins and channels
+  channels/  one settings file per channel; cameras.json holds stream URLs
   prompt.md  the one system prompt
+scripts/     acceptance checks for a running shell
 docs/        the spec
 ```
 
 Dependencies point one way: `core` ← `engine`, `caps`, `queue`, `audit` ←
-`runtime`, `plugins`, `media` ← `channels` ← `shell`. The shell is the only crate that knows them
-all.
+`runtime`, `plugins`, `media` ← `channels` ← `shell`. The shell is the only
+crate that knows them all. The only third-party crates are `serde`,
+`serde_json` and, on macOS, the `objc2` bindings for Metal.
 
 ## What makes it what it is
 
@@ -103,44 +149,59 @@ Each of these is a type or a test, not a convention.
 | Effects come from a fixed set | `Effect` is a closed enum; `exec:sh` does not parse |
 | No command, script or raw path | `Capability::call` takes schema-checked JSON; an `Area` rejects any name that is not a plain file name |
 | A call outside the policy is refused by the host, not by a grammar | `Host::call`, tested with well-formed calls to real capabilities |
+| Tool calls are decoded under a grammar | `Grammar::for_capabilities`, sent with every turn to an engine that decodes under one |
 | A prompt naming a missing capability fails to load | `Host::check_prompt`, run in `Shell::load` |
-| No secrets in context | `CapabilitySpec` has no field for resources; the camera test looks for the stream URL in every spec and result |
+| No secrets in context | `CapabilitySpec` has no field for resources; a media error has no text field a URL could end up in; tests look for the stream URL in specs, results and errors |
 | The core knows a channel or plugin only by its name | the shell passes `channels/<name>.json` on unread; `Trigger` is `Ask` or `Channel { name }`; no core crate has a camera type |
-| Hardware media is platform-specific and outside the core | `llisp_media::Media`; `camera.snapshot` declares the device its backend names (`videotoolbox` here, `nvdec` on a Jetson) |
-| Narrow file effects | `State::grant` turns `append:notes` into a directory handle that cannot rewrite |
+| Media is platform-specific and outside the core | `llisp_media::Media`; `camera.snapshot` declares the device its backend names |
+| Narrow file effects | `State::grant` turns `append:notes` into a directory handle that cannot read back or rewrite |
 | Optional engine operations each have a fallback | `Optional::fallback`; an engine without a prefix cache is recorded as `prefilled` |
 | One prompt, always warm | one `Prefix` segment for every message; the policy narrows it with a header |
-| Background messages never show up in the conversation | `Context::truncate` back to the mark, tested end to end |
-| The queue survives restarts | `Queue::open`, tested by dropping it mid-run |
-| Record first, wake rules, stop rules | `Shell::arrive` and `Policy::stop_after` |
-| Bounded runs | `Limits`, defaults 6 turns, 5 calls, 4 images, 1,024 tokens, 300 s |
+| Background messages never show up in the conversation | `Context::truncate` back to the mark, on success and on failure |
+| The queue survives restarts | `Queue::open`; a run cut short is recorded as interrupted, once |
+| Record first, wake rules, stop rules | `Ingress::arrive` and `Policy::stop_after` |
+| Bounded runs | `Limits`, defaults 6 turns, 5 calls, 4 images, 1,024 tokens, 300 s; a message is tried 3 times at most, not counting attempts lost to an engine outage |
+| An engine outage loses nothing | the run loop waits for the engine instead of spending attempts; tested by stopping the model server with a question queued |
+| Nothing is open without a token | every route but the static page needs the device token, which lives in a file of its own |
+| Kernels are measured against a reference, not trusted | `llisp eval kernel-correctness`; the references share no code with the kernels, and a test proves the suite fails a kernel that reads nibbles in the wrong order |
 | At least 1.5 GiB stays free | `memory::Plan::check` names the part to shrink |
 
 ## What is not here yet
 
-- **No model runs.** `MockEngine` replays a script. `RemoteEngine` and
-  `EdgeRuntime` describe themselves and return `NotImplemented`.
-- **No server.** `api.rs` lists the routes; nothing listens, so nothing
-  checks a token yet.
+- **The own runtime does not run a model.** Inference is `llama-server`
+  behind `RemoteEngine`. `EdgeRuntime` has a Metal device layer and four
+  matvec kernels (Q4_0, Q2_0, NVFP4, MXFP4), plain and untuned, compiled from
+  source when the device opens. The codebook formats (most of what is left
+  of the expert layers), attention, norms, routing and the model graph are
+  still to write. There is no CUDA layer.
+- **Frames come from an `ffmpeg` program**, not from an in-process decoder.
+  It is run with a fixed argument vector and a hard timeout, and its output
+  is never read into a message. Hardware decode is requested and falls back
+  to software, because VideoToolbox decode through ffmpeg sometimes hangs.
+- **Answers are fetched, not streamed.**
 - **No MCP client and no sandbox.** `caps::mcp` has the manifest types only.
-- **No media.** Both media backends are stubs, so `camera.snapshot` is
-  declared in full and returns `unavailable`. There is no media store and no
-  image path.
-- **No kernels.** `crates/runtime/kernels/` is empty.
-- **No evaluation suite runs.** `llisp eval` lists them.
+- **Channels are pushed to with the device token.** Per-channel secrets in
+  the URL are not built.
+- **Two evaluation suites run**, kernel correctness and model tensors. The
+  others are listed by `llisp eval`.
 - **An interrupted message restarts from turn 0.** The queue records its
   completed turns, but the context is not saved with it.
-- **A failed run is retried on the next step, with no limit.** A message
-  that always fails blocks the queue behind it.
+- **A question waits for the whole background run**, not just its turn.
+- **A conversation ends without a summary** being written to state.
+- **The time limit is checked between turns**, so one slow turn can overrun
+  it.
 - **The prefix is saved at load and never restored.** Nothing rebuilds the
   context yet; every cut is a truncation.
-- **A question waits for the whole background run**, not just its turn.
-  The queue can pause a message; the run loop does not yield yet.
-- **A conversation ends without a summary** being written to state.
-- **Answers are kept in memory** and lost on restart.
-- **Nothing pumps the channels.** `Shell::pump` asks every channel what has
-  arrived, which is how a timer fires; no loop calls it yet. Push channels
-  wait on the server.
+- **Timestamps are UTC.**
+
+## Standing on
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT): the model
+  server, the GGUF format, and the reference for every weight format. The
+  CPU references in `crates/eval` are ports of ggml's quantizers, and the
+  Metal kernels follow its Metal backend where noted in each shader.
+- [MLX](https://github.com/ml-explore/mlx) (MIT): the accumulate-then-scale
+  pattern in the 4-bit float kernels.
 
 ## License
 

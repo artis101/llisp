@@ -60,6 +60,9 @@ pub enum Event {
         turn: u32,
         tokens_in: u32,
         tokens_out: u32,
+        /// Input tokens the engine already had cached.
+        #[serde(default)]
+        tokens_cached: u32,
         ms: u64,
         /// The capability call the model made this turn, with arguments.
         call: Option<ToolCall>,
@@ -90,7 +93,7 @@ pub struct Record {
     pub event: Event,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AuditLog {
     path: PathBuf,
 }
@@ -119,12 +122,14 @@ impl AuditLog {
             .write_all(line.as_bytes())
     }
 
-    /// Every record, oldest first. Behind `GET /runs`.
+    /// Every record, oldest first. Behind `GET /runs`. A line that cannot
+    /// be read, such as one torn by a crash, is skipped: one bad line must
+    /// not hide every other record.
     pub fn records(&self) -> io::Result<Vec<Record>> {
-        fs::read_to_string(&self.path)?
+        Ok(fs::read_to_string(&self.path)?
             .lines()
-            .map(|line| serde_json::from_str(line).map_err(io::Error::from))
-            .collect()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect())
     }
 
     /// One run's records. Behind `GET /runs/<id>`.

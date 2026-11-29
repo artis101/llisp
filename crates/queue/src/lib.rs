@@ -25,9 +25,19 @@ pub struct Entry {
     /// Times the model has started on it. More than one means a retry.
     #[serde(default)]
     pub attempts: u32,
+    /// How many of those attempts failed only because the engine was not
+    /// there. They are not held against the message.
+    #[serde(default)]
+    pub outages: u32,
 }
 
 impl Entry {
+    /// Attempts that count against the message: all but the ones lost to
+    /// an engine outage.
+    pub fn failures(&self) -> u32 {
+        self.attempts.saturating_sub(self.outages)
+    }
+
     /// The id of the run handling this message. A retry is a run of its
     /// own, so its records never mix with the attempt it replaces.
     pub fn run_id(&self) -> String {
@@ -126,6 +136,7 @@ impl Queue {
                     completed_turns: 0,
                     running: false,
                     attempts: 0,
+                    outages: 0,
                 });
                 id
             }
@@ -152,7 +163,15 @@ impl Queue {
         entry.running = true;
         entry.attempts += 1;
         let taken = entry.clone();
-        self.save()?;
+        // If the take cannot be saved it did not happen: otherwise the
+        // message would stay marked running with nobody handling it.
+        if let Err(error) = self.save() {
+            if let Some(entry) = self.entry_mut(taken.message.id) {
+                entry.running = false;
+                entry.attempts -= 1;
+            }
+            return Err(error);
+        }
         Ok(Some(taken))
     }
 
@@ -173,10 +192,28 @@ impl Queue {
         self.save()
     }
 
+    /// Put a running message back to wait after an attempt that failed
+    /// because the engine was unavailable. That attempt does not count.
+    pub fn forgive(&mut self, id: MessageId) -> io::Result<()> {
+        if let Some(entry) = self.entry_mut(id) {
+            entry.running = false;
+            entry.outages += 1;
+        }
+        self.save()
+    }
+
     /// The message is handled. It leaves the queue.
     pub fn done(&mut self, id: MessageId) -> io::Result<()> {
         self.saved.entries.retain(|entry| entry.message.id != id);
         self.save()
+    }
+
+    /// Whether a message is still waiting or running.
+    pub fn contains(&self, id: MessageId) -> bool {
+        self.saved
+            .entries
+            .iter()
+            .any(|entry| entry.message.id == id)
     }
 
     /// Messages waiting or running.
@@ -288,5 +325,22 @@ mod tests {
         queue.done(id).unwrap();
         assert_eq!(Queue::open(&path).unwrap().depth(), 0);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn an_attempt_lost_to_an_outage_is_not_held_against_the_message() {
+        let mut queue = Queue::in_memory();
+        let id = queue
+            .submit(draft("event", None), Priority::Background)
+            .unwrap();
+        for _ in 0..5 {
+            queue.take().unwrap().unwrap();
+            queue.forgive(id).unwrap();
+        }
+        let entry = queue.take().unwrap().unwrap();
+        // Six starts, five of them outages: one counts.
+        assert_eq!((entry.attempts, entry.failures()), (6, 1));
+        // Each start is still a run of its own.
+        assert_eq!(entry.run_id(), format!("r-{id}-6"));
     }
 }
