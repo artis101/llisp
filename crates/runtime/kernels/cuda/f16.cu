@@ -5,8 +5,19 @@ extern "C" __global__ void matvec_f16(MATVEC_ARGS) {
     const uchar *r = w + (ulong)row * p.cols * 2;
     MATVEC_EACH
         float sum = 0.0f;
-        for (uint i = lane; i < p.cols; i += LANES) {
-            sum += half_even(r + 2 * i) * x[i];
+        if (((size_t)r & 7) == 0 && p.cols % 4 == 0) {
+            // Four halves to a read, and their four inputs to another.
+            for (uint u = lane; u < p.cols / 4; u += LANES) {
+                const ulong four = ((const ulong *)r)[u];
+                const float4 v = make_float4(
+                    half_bits((uint)four & 0xffffu), half_bits((uint)(four >> 16) & 0xffffu),
+                    half_bits((uint)(four >> 32) & 0xffffu), half_bits((uint)(four >> 48)));
+                sum += dot(v, x4(x + 4 * u));
+            }
+        } else {
+            for (uint i = lane; i < p.cols; i += LANES) {
+                sum += half_even(r + 2 * i) * x[i];
+            }
         }
         write_row(y, row_scale, row, sum, lane);
     MATVEC_END

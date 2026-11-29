@@ -334,7 +334,9 @@ impl<'a> Encoder<'a> {
     /// Memory for something only this layer visit reads.
     fn alloc(&mut self, len: usize) -> u32 {
         let at = self.scratch;
-        self.scratch += len as u32;
+        // On a boundary of four floats, where a kernel can read four of
+        // them at once.
+        self.scratch += (len as u32).next_multiple_of(4);
         // One position alone may run on into the rest of the memory, which
         // is how every visit's intermediates stay readable for a trace.
         let end = if self.count == 1 {

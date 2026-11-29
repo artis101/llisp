@@ -32,6 +32,8 @@ use crate::quant::Format;
 
 /// Threads in one warp, which every matvec kernel is written for.
 const LANES: usize = 32;
+/// Warps to a block of a matvec kernel: `WARPS` in `common.cuh`.
+const WARPS: usize = 4;
 
 /// What every kernel's source starts with.
 const COMMON: &str = include_str!("../kernels/cuda/common.cuh");
@@ -896,6 +898,15 @@ impl Batch<'_> {
         if let (Err(error), None) = (check(code, what), &self.first_error) {
             self.first_error = Some(error);
         }
+        if let Some(profile) = profile() {
+            let started = std::time::Instant::now();
+            // SAFETY: the context is current since the batch was made.
+            unsafe { (self.gpu.context.api.ctx_sync)() };
+            let mut profile = profile.lock().unwrap();
+            let entry = profile.entry(what.to_string()).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += started.elapsed().as_secs_f64();
+        }
     }
 
     /// `y[y_at..][..rows] = scale * W x[x_at..][..cols]`, where `W` is
@@ -930,7 +941,14 @@ impl Batch<'_> {
         y: (&Floats, usize),
         shape: &Shape,
     ) -> Result<()> {
-        let what = format.name();
+        // A profile tells the shapes apart.
+        let label;
+        let what = if profile().is_some() {
+            label = format!("{} {rows}x{cols}", format.name());
+            label.as_str()
+        } else {
+            format.name()
+        };
         let (matrix, at) = weights;
         let gpu = self.gpu;
         let Some(&(kernel, align)) = gpu.matvec.get(&format) else {
@@ -1038,7 +1056,13 @@ impl Batch<'_> {
                 let grid = (rows.div_ceil(TILE_ROWS), jobs, 1);
                 self.launch(tiles, grid, TILE_THREADS, &mut arguments, what);
             }
-            None => self.launch(kernel, (rows * jobs, 1, 1), LANES, &mut arguments, what),
+            None => self.launch(
+                kernel,
+                ((rows * jobs).div_ceil(WARPS), 1, 1),
+                WARPS * LANES,
+                &mut arguments,
+                what,
+            ),
         }
         Ok(())
     }
@@ -1165,6 +1189,40 @@ impl Batch<'_> {
             Some(error) => Err(error),
             None => waited,
         }
+    }
+}
+
+type Profile = std::sync::Mutex<std::collections::BTreeMap<String, (usize, f64)>>;
+
+/// With `LLISP_PROFILE` set, every launch is waited for and its time kept
+/// by kernel: slower in all, and it says where a batch's time goes.
+fn profile() -> Option<&'static Profile> {
+    static PROFILE: std::sync::OnceLock<Option<Profile>> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| std::env::var_os("LLISP_PROFILE").map(|_| Profile::default()))
+        .as_ref()
+}
+
+/// Prints what [`profile`] gathered, the largest first, and forgets it.
+pub fn print_profile() {
+    let Some(profile) = profile() else { return };
+    let mut rows: Vec<_> = std::mem::take(&mut *profile.lock().unwrap())
+        .into_iter()
+        .collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let all: f64 = rows.iter().map(|row| row.1.1).sum();
+    eprintln!(
+        "profile: {:.1} ms in {} launches",
+        all * 1e3,
+        rows.iter().map(|r| r.1.0).sum::<usize>()
+    );
+    for (what, (count, time)) in rows {
+        eprintln!(
+            "  {what:20} {count:7} launches {:9.2} ms {:5.1}%  {:7.1} us each",
+            time * 1e3,
+            100.0 * time / all,
+            time * 1e6 / count as f64
+        );
     }
 }
 

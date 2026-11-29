@@ -5,7 +5,7 @@
 //
 // A matvec kernel computes y[row] = scale * dot(W[row], x) for a matrix
 // stored in one weight format, rows of whole blocks one after another. It
-// runs as blocks of one warp (32 threads), one block per row: the threads
+// runs one warp (32 threads) per row, WARPS of them to a block: the threads
 // share the row's weight blocks between them, and the row's sum is the sum
 // over the warp.
 //
@@ -31,6 +31,11 @@ typedef unsigned long long ulong;
 
 #define NONE 0xffffffffu
 #define LANES 32
+// Warps to a block of a matvec kernel, a row each. A device runs only so
+// many blocks at once, far fewer than it can run warps, and a row is
+// mostly waiting for memory: one warp to a block left two thirds of the
+// device idle.
+#define WARPS 4
 
 struct MatvecParams {
     uint rows;
@@ -53,20 +58,23 @@ struct MatvecParams {
 // row's block computes it for one position after another, each position's
 // sum added up exactly as it would be alone. What the job table is, and
 // what a slot is, is said in kernels/gpu/common.metal; it is the same
-// here: `rows * jobs` blocks, block b being row b % rows of job b / rows.
+// here: `rows * jobs` warps, warp u being row u % rows of job u / rows.
 #define MATVEC_JOB \
-    const uint lane = threadIdx.x; \
-    const uint row = blockIdx.x % p.rows; \
+    const uint lane = threadIdx.x % LANES; \
+    const uint unit = blockIdx.x * WARPS + threadIdx.x / LANES; \
+    const uint row = unit % p.rows; \
+    const uint job = unit / p.rows; \
     uint expert = 0, turns = p.batch, entries = 0; \
     if (p.jobs != NONE) { \
         const uint *table = ids + p.jobs; \
-        const uint job = blockIdx.x / p.rows; \
         if (job >= table[0]) { \
             return; \
         } \
         expert = table[1 + 3 * job]; \
         turns = table[2 + 3 * job]; \
         entries = table[3 + 3 * job]; \
+    } else if (job != 0) { \
+        return; \
     } \
     w += (ulong)expert * p.expert_bytes; \
     const float row_scale = p.scale * scales[expert]; \
@@ -152,8 +160,13 @@ static __device__ __forceinline__ float dot(float4 a, float4 b) {
     return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
 }
 
-// The four values from `x`, at any float boundary.
+// The four values from `x`, at any float boundary: in one read where
+// they lie on a boundary of four floats, which is where the graph puts
+// its inputs, and a read is what a row's time goes on.
 static __device__ __forceinline__ float4 x4(const float *x) {
+    if (((size_t)x & 15) == 0) {
+        return *(const float4 *)x;
+    }
     return make_float4(x[0], x[1], x[2], x[3]);
 }
 
