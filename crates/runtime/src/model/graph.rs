@@ -39,7 +39,7 @@ const SCRATCH: usize = 200_000;
 
 /// The most positions that go through the graph together. More of them
 /// share each expert's weights, and each needs its own working memory.
-pub(crate) const MAX_BATCH: usize = 256;
+pub(crate) const MAX_BATCH: usize = 512;
 
 /// From this many positions on, a batch's products go a tile at a time,
 /// unless `LLISP_EXACT` asks for every sum to be added up as it is for a
@@ -47,7 +47,7 @@ pub(crate) const MAX_BATCH: usize = 256;
 const TILED_FROM: usize = 8;
 
 /// From this many (position, slot) pairs on, so does an expert's work.
-const TILE_FROM: usize = 16;
+const TILE_FROM: usize = 4;
 
 /// Where one layer's small tensors are in the constants.
 struct LayerConsts {

@@ -177,15 +177,15 @@ Each of these is a type or a test, not a convention.
   (`inkling2_loop`) and nothing else. A whole position is one batch on the
   GPU; the processor path is kept as the definition it is checked against.
   Every weight is read in the format the file stores it in. A prompt's
-  positions go through the graph up to 256 at a time, about 50 a second
-  on an M4 at short context and about 35 past 2,000 positions, where
-  attention takes over; llama.cpp reaches about 90, in half precision.
-  With `LLISP_HALF` set the batches' products are multiplied in half
-  precision too, about a tenth faster and good to three digits each.
-  Generation is one position at a time, about 20 a second, and falls off
-  with context. Images are projected on the GPU, about a second for a
-  1280x720 frame. The model's file is pinned in memory. There is no CUDA
-  layer.
+  positions go through the graph up to 512 at a time: about 160 a second
+  on an M4 at short context and about 115 at 4,000 positions, in single
+  precision, where llama.cpp reaches about 90 in half precision. With
+  `LLISP_HALF` set the batches' products are multiplied in half precision
+  too, good to three digits each. Generation is one position at a time,
+  about 20 a second, 18 at 4,000 positions. Images are projected on the
+  GPU, about a second for a 1280x720 frame. `LLISP_TIMING` prints where
+  each turn's time went. The model's file is pinned in memory. There is
+  no CUDA layer.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 91 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,

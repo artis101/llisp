@@ -113,7 +113,9 @@ kernel void matmat(device const uchar *w [[buffer(0)]],
     // with no input is left out.
     const uint mine = n - min(n, 16 * uint(sg / 2));
     const bool active = mine > 0;
-    const uint blocks = mine > 8 ? 2 : 1;
+    // Said as a flag and not a count, so that every loop below has a
+    // length the compiler knows and unrolls.
+    const bool both = mine > 8;
 
     for (uint k = 0; k < p.cols; k += TILE_K) {
         float4x4 piece;
@@ -156,12 +158,18 @@ kernel void matmat(device const uchar *w [[buffer(0)]],
                     simdgroup_load(ma[i], from_a + 64 * i, 8, 0, false);
                 }
                 simdgroup_barrier(mem_flags::mem_none);
-                for (uint i = 0; i < blocks; i++) {
-                    simdgroup_load(mb[i], from_b + 64 * i, 8, 0, false);
+                simdgroup_load(mb[0], from_b, 8, 0, false);
+                if (both) {
+                    simdgroup_load(mb[1], from_b + 64, 8, 0, false);
                 }
                 simdgroup_barrier(mem_flags::mem_none);
-                for (uint i = 0; i < 4 * blocks; i++) {
-                    simdgroup_multiply_accumulate(mc[i], mb[i / 4], ma[i % 4], mc[i]);
+                for (uint i = 0; i < 4; i++) {
+                    simdgroup_multiply_accumulate(mc[i], mb[0], ma[i], mc[i]);
+                }
+                if (both) {
+                    for (uint i = 0; i < 4; i++) {
+                        simdgroup_multiply_accumulate(mc[4 + i], mb[1], ma[i], mc[4 + i]);
+                    }
                 }
                 from_a += 8 * 64;
                 from_b += 4 * 64;
@@ -174,8 +182,13 @@ kernel void matmat(device const uchar *w [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (active) {
         threadgroup float *sums = sc + 32 * (sg % 2) + 16 * (sg / 2) * TILE_ROWS;
-        for (uint i = 0; i < 4 * blocks; i++) {
-            simdgroup_store(mc[i], sums + 8 * (i % 4) + 8 * TILE_ROWS * (i / 4), TILE_ROWS, 0, false);
+        for (uint i = 0; i < 4; i++) {
+            simdgroup_store(mc[i], sums + 8 * i, TILE_ROWS, 0, false);
+        }
+        if (both) {
+            for (uint i = 0; i < 4; i++) {
+                simdgroup_store(mc[4 + i], sums + 8 * i + 8 * TILE_ROWS, TILE_ROWS, 0, false);
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -8,7 +8,13 @@
 //! every time, and almost all of it is what was sent before, so a turn
 //! evaluates only what follows the longest shared prefix.
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use llisp_core::{MediaHandle, ToolCall};
 use llisp_engine::{
@@ -36,10 +42,28 @@ pub trait Embedder: Send {
 
 impl Embedder for Projector {
     fn embed_jpeg(&self, jpeg: &[u8]) -> std::result::Result<Vec<f32>, String> {
-        match Projector::embed_jpeg(self, jpeg) {
-            Ok(embeddings) => Ok(embeddings.data),
-            Err(error) => Err(error.to_string()),
+        let started = Instant::now();
+        let image = crate::vision::decode_jpeg(jpeg).map_err(|error| error.to_string())?;
+        let decoded = started.elapsed();
+        let started = Instant::now();
+        let embeddings = self
+            .embed_rgb(image.width, image.height, &image.rgb8)
+            .map_err(|error| error.to_string())?;
+        if timing() {
+            eprintln!(
+                "timing: {}x{} image decoded in {:.2} s, embedded in {:.2} s{}",
+                image.width,
+                image.height,
+                decoded.as_secs_f32(),
+                started.elapsed().as_secs_f32(),
+                if self.on_device() {
+                    " on the device"
+                } else {
+                    " on the processor"
+                }
+            );
         }
+        Ok(embeddings.data)
     }
 }
 
@@ -351,6 +375,11 @@ impl Loaded {
     }
 }
 
+/// Whether `LLISP_TIMING` asks for a line of timings per turn on stderr.
+fn timing() -> bool {
+    std::env::var_os("LLISP_TIMING").is_some()
+}
+
 /// Positions the engine aims to give the model at a time, when the
 /// blocks are short enough to choose.
 const RUN: usize = 1024;
@@ -412,14 +441,27 @@ impl EdgeRuntime {
         let loaded = self.loaded()?;
         let (messages, media) = messages(context)?;
         let prompt = chat::render(&messages, Effort::default()).map_err(backend)?;
+        let started = Instant::now();
         let items = loaded.items(&prompt, &media, dir.as_ref())?;
+        let read = started.elapsed();
         if items.len() >= CONTEXT_LEN as usize {
             return Err(backend(format!(
                 "the context is {} positions and the engine holds {CONTEXT_LEN}",
                 items.len()
             )));
         }
+        let started = Instant::now();
         let kept = loaded.sync(&items)?;
+        if timing() {
+            let new = items.len() - kept as usize;
+            let took = started.elapsed().as_secs_f32();
+            eprintln!(
+                "timing: prompt read (tokens, images) {:.2} s; {new} of {} positions evaluated in {took:.2} s, {:.1}/s",
+                read.as_secs_f32(),
+                items.len(),
+                new as f32 / took.max(1e-6)
+            );
+        }
         Ok((items.len() as u32, kept, prompt.starts_in))
     }
 }
@@ -525,14 +567,18 @@ impl Engine for EdgeRuntime {
             seed: request.sampling.seed,
             ..SamplerParams::default()
         });
+        let mut spent = [Duration::ZERO; 3];
         let parsed = {
             let mut parser = Parser::new(&loaded.tokenizer, starts_in).map_err(backend)?;
             while (generated.len() as u32) < budget {
+                let started = Instant::now();
                 let hidden = loaded
                     .hidden
                     .as_ref()
                     .ok_or_else(|| backend("no position has been evaluated"))?;
                 let logits = loaded.model.logits(hidden);
+                spent[0] += started.elapsed();
+                let started = Instant::now();
                 let bound = constraint
                     .as_ref()
                     .filter(|_| parser.region() == Region::Text);
@@ -554,16 +600,26 @@ impl Engine for EdgeRuntime {
                 if let Delta::Content(text) = step.delta {
                     on_text(&text);
                 }
+                spent[1] += started.elapsed();
                 if parser.region() == Region::Ended {
                     break;
                 }
+                let started = Instant::now();
                 // The parser borrows the tokenizer, not the state.
                 let hidden = loaded.model.step(&mut loaded.state, Input::Token(id), None);
                 loaded.hidden = Some(hidden);
                 loaded.seq.push(Item::Token(id));
+                spent[2] += started.elapsed();
             }
             parser.finish()
         };
+        if timing() {
+            let [logits, sample, step] = spent.map(|d| d.as_secs_f32());
+            eprintln!(
+                "timing: {} tokens generated: logits {logits:.2} s, sampling {sample:.2} s, positions {step:.2} s",
+                generated.len()
+            );
+        }
         if std::env::var_os("LLISP_TRACE_TOKENS").is_some() {
             // The raw turn, control tokens spelled out, for debugging.
             let raw: Vec<u8> = generated

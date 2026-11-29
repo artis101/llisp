@@ -21,7 +21,7 @@ fn apart(ours: &[f32], theirs: &[f32]) -> f32 {
 }
 
 /// Batch sizes, taken in turn: odd ones, single positions and full ones.
-const SIZES: [usize; 10] = [1, 2, 3, 7, 16, 33, 64, 5, 200, 256];
+const SIZES: [usize; 10] = [1, 2, 3, 7, 16, 33, 64, 5, 200, 512];
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
