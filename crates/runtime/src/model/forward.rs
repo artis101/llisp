@@ -788,7 +788,10 @@ impl Model {
         #[cfg(target_os = "macos")]
         if let (Some(graph), Some(accel), Some(dev)) = (&self.graph, &self.accel, &mut state.dev) {
             let mut hidden = Vec::new();
-            for inputs in inputs.chunks(super::graph::MAX_BATCH) {
+            // As few batches as hold them, of even sizes: a short last
+            // batch would share its experts' weights among fewer.
+            let batches = inputs.len().div_ceil(super::graph::MAX_BATCH);
+            for inputs in inputs.chunks(inputs.len().div_ceil(batches)) {
                 let mut rows = Vec::with_capacity(inputs.len() * self.hp.n_embd);
                 for input in inputs {
                     rows.extend(self.enter(input, &mut None));

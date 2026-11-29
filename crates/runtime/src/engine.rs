@@ -353,7 +353,7 @@ impl Loaded {
 
 /// Positions the engine aims to give the model at a time, when the
 /// blocks are short enough to choose.
-const RUN: usize = 256;
+const RUN: usize = 1024;
 
 /// The project's own engine.
 pub struct EdgeRuntime {

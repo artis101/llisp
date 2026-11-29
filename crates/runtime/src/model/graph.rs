@@ -100,7 +100,10 @@ pub(crate) struct DevState {
     hist: Floats,
     /// Attention's scratch: a float per head and cached position.
     scores: Floats,
-    /// Keys and values per slot, `kv` halves per position.
+    /// Keys per slot, `kv` halves per position, a position after the
+    /// other; and values, as many, a value after the other: each of the
+    /// `kv` has a row of `capacity` halves, one per position, so that
+    /// averaging over positions reads memory in order.
     k: Vec<Floats>,
     v: Vec<Floats>,
     capacity: usize,
@@ -261,9 +264,23 @@ impl DevState {
             capacity *= 2;
         }
         if capacity > self.capacity {
-            for cache in self.k.iter_mut().chain(&mut self.v) {
+            for cache in &mut self.k {
                 let mut larger = accel.gpu.floats(capacity * kv / 2)?;
                 larger.get_mut()[..cache.len()].copy_from_slice(cache.get());
+                *cache = larger;
+            }
+            // A value's positions lie one after another, so each of its
+            // rows moves to where the longer rows put it.
+            let (old, new) = (self.capacity / 2, capacity / 2);
+            for cache in &mut self.v {
+                let mut larger = accel.gpu.floats(capacity * kv / 2)?;
+                for (to, from) in larger
+                    .get_mut()
+                    .chunks_exact_mut(new)
+                    .zip(cache.get().chunks_exact(old))
+                {
+                    to[..old].copy_from_slice(from);
+                }
                 *cache = larger;
             }
             self.capacity = capacity;
@@ -301,6 +318,8 @@ struct Encoder<'a> {
     tiled: bool,
     /// The batch's first position.
     pos: usize,
+    /// Positions the caches have room for.
+    capacity: usize,
     probes: Option<Vec<Probe>>,
 }
 
@@ -802,7 +821,7 @@ impl<'a> Encoder<'a> {
         // The batch joins the cache before any of it attends.
         let (all_keys, all_values) = (self.k, self.v);
         let (keys, values) = (&all_keys[slot], &all_values[slot]);
-        let params = [kv as u32, k, v, self.pos as u32];
+        let params = [kv as u32, k, v, self.pos as u32, self.capacity as u32];
         self.run(
             "store_kv",
             [Some(keys), Some(values)],
@@ -835,6 +854,7 @@ impl<'a> Encoder<'a> {
             attended,
             words(1.0 / (d as f32).sqrt()),
             span as u32,
+            self.capacity as u32,
         ];
         let scores = self.scores;
         let per_position = Grid::Plane {
@@ -852,10 +872,7 @@ impl<'a> Encoder<'a> {
             threads: 256,
         };
         self.run("attend_weights", [Some(scores), None], &params, per_head);
-        let per_value = Grid::Plane {
-            width: d,
-            height: hp.n_head,
-        };
+        let per_value = Grid::Groups(d * hp.n_head);
         self.run(
             "attend_values",
             [Some(values), Some(scores)],
@@ -941,6 +958,7 @@ impl Model {
             scratch: state.kept as u32,
             tiled: count >= TILED_FROM && std::env::var_os("LLISP_EXACT").is_none(),
             pos,
+            capacity: state.capacity,
             probes: trace.as_ref().map(|_| Vec::new()),
         };
         let (start, end) = (hp.loop_start, hp.loop_end);

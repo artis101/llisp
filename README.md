@@ -187,7 +187,7 @@ Each of these is a type or a test, not a convention.
   1280x720 frame. The model's file is pinned in memory. There is no CUDA
   layer.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
-  engine picks the same next token on 94 of 98 positions of a chat prompt,
+  engine picks the same next token on 91 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,
   tokenizer, chat format and grammar matcher match the reference exactly on
   what was tested.

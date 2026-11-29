@@ -323,6 +323,7 @@ struct StoreParams {
     uint k;
     uint v;
     uint pos;
+    uint cap;       // positions the caches have room for
 };
 
 kernel void store_kv(device const float *m [[buffer(0)]],
@@ -338,7 +339,7 @@ kernel void store_kv(device const float *m [[buffer(0)]],
     POSITION(at.z)
     const ulong pos = p.pos + at.z;
     keys[pos * p.kv + i] = half(m[p.k + i]);
-    values[pos * p.kv + i] = half(m[p.v + i]);
+    values[ulong(i) * p.cap + pos] = half(m[p.v + i]);
 }
 
 // ---------------------------------------------------------------------
@@ -375,6 +376,7 @@ struct AttendParams {
     uint dst;       // in m: heads runs of d
     float kq_scale;
     uint span;
+    uint cap;       // positions the caches have room for
 };
 
 // The first cached position in view of `pos`.
@@ -466,29 +468,33 @@ kernel void attend_weights(device float *scratch [[buffer(2)]],
     }
 }
 
-// One thread per (value index, head).
+// One SIMD group per (value index, head) and position: lane l adds up
+// the cached positions l, l + 32, ..., so that a long view is thirty-two
+// short sums and not one long one.
 kernel void attend_values(device float *m [[buffer(0)]],
                           device const half *values [[buffer(2)]],
                           device const float *scratch [[buffer(3)]],
                           constant AttendParams &p [[buffer(4)]],
                           constant Spread &sp [[buffer(5)]],
-                          uint3 at [[thread_position_in_grid]]) {
-    const uint h = at.y;
-    if (at.x >= p.d || h >= p.heads) {
-        return;
-    }
-    POSITION(at.z)
-    const uint pos = p.pos + at.z;
+                          uint3 group [[threadgroup_position_in_grid]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    const uint h = group.x / p.d;
+    const uint i = group.x % p.d;
+    POSITION(group.z)
+    const uint pos = p.pos + group.z;
     const uint oldest = oldest_of(pos, p.window);
     const uint count = pos - oldest + 1;
-    device const float *weight = scratch + (ulong(at.z) * p.heads + h) * p.span;
-    device const half *value = values + ulong(oldest) * p.kv + (h / p.share) * p.d + at.x;
+    device const float *weight = scratch + (ulong(group.z) * p.heads + h) * p.span;
+    device const half *value = values + ulong((h / p.share) * p.d + i) * p.cap + oldest;
     float sum = 0.0f;
-    for (uint i = 0; i < count; i++) {
-        sum += weight[i] * float(value[ulong(i) * p.kv]);
+    for (uint at = lane; at < count; at += LANES) {
+        sum += weight[at] * float(value[at]);
     }
-    const float gate = m[p.gate + h * p.d + at.x];
-    m[p.dst + h * p.d + at.x] = sum * (1.0f / (1.0f + exp(-gate)));
+    const float total = simd_sum(sum);
+    if (lane == 0) {
+        const float gate = m[p.gate + h * p.d + i];
+        m[p.dst + h * p.d + i] = total * (1.0f / (1.0f + exp(-gate)));
+    }
 }
 
 // ---------------------------------------------------------------------
