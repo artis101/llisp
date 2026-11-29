@@ -229,6 +229,7 @@ pub struct Model {
     pub(crate) output_res_query: Vec<f32>,
     pub(crate) accel: Option<Accel>,
     /// The whole position on the device, when every large tensor is there.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) graph: Option<graph::Graph>,
 }
 

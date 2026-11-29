@@ -15,6 +15,9 @@ pub mod engine;
 pub mod gguf;
 #[cfg(target_os = "macos")]
 pub mod gpu;
+#[cfg(target_os = "linux")]
+#[path = "cuda.rs"]
+pub mod gpu;
 pub mod memory;
 #[cfg(target_os = "macos")]
 pub mod metal;
