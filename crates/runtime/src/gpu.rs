@@ -803,6 +803,9 @@ impl Batch<'_> {
                 depth: 1,
             },
         );
+        if profile().is_some() {
+            self.profiled(&format!("{what} {rows}x{cols}"));
+        }
         Ok(())
     }
 
@@ -883,6 +886,7 @@ impl Batch<'_> {
                 );
             }
         }
+        self.profiled(kernel);
     }
 
     fn flat(
@@ -916,6 +920,7 @@ impl Batch<'_> {
                 depth: 1,
             },
         );
+        self.profiled(kernel);
     }
 
     /// The expert activation: `input` is `experts` runs of gate then up,
@@ -972,6 +977,33 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// With a profile on: runs what was collected so far, which is the
+    /// one kernel just encoded, keeps the device's time for it under
+    /// `what`, and starts a new command buffer.
+    fn profiled(&mut self, what: &str) {
+        let Some(profile) = profile() else { return };
+        self.encoder.endEncoding();
+        self.command.commit();
+        self.command.waitUntilCompleted();
+        // SAFETY: two properties of a completed command buffer, each a
+        // double of seconds.
+        let seconds = unsafe {
+            let end: f64 = objc2::msg_send![&*self.command, GPUEndTime];
+            let start: f64 = objc2::msg_send![&*self.command, GPUStartTime];
+            end - start
+        };
+        {
+            let mut times = profile.lock().unwrap();
+            let entry = times.entry(what.to_string()).or_insert((0, 0.0));
+            entry.0 += 1;
+            entry.1 += seconds;
+        }
+        let command = self.gpu.queue.commandBuffer().expect("a command buffer");
+        let encoder = command.computeCommandEncoder().expect("an encoder");
+        self.command = command;
+        self.encoder = encoder;
+    }
+
     /// Runs everything collected, in order, and waits for it.
     pub fn run(self) -> Result<()> {
         self.encoder.endEncoding();
@@ -986,6 +1018,41 @@ impl Batch<'_> {
             return Err(failed("run", why));
         }
         Ok(())
+    }
+}
+
+type Profile = std::sync::Mutex<std::collections::BTreeMap<String, (usize, f64)>>;
+
+/// With `LLISP_PROFILE` set, every kernel runs in a command buffer of its
+/// own and the device's time for it is kept by kernel: slower in all, and
+/// it says where a batch's time goes.
+fn profile() -> Option<&'static Profile> {
+    static PROFILE: std::sync::OnceLock<Option<Profile>> = std::sync::OnceLock::new();
+    PROFILE
+        .get_or_init(|| std::env::var_os("LLISP_PROFILE").map(|_| Profile::default()))
+        .as_ref()
+}
+
+/// Prints what the profile gathered, the largest first, and forgets it.
+pub fn print_profile() {
+    let Some(profile) = profile() else { return };
+    let mut rows: Vec<_> = std::mem::take(&mut *profile.lock().unwrap())
+        .into_iter()
+        .collect();
+    rows.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    let all: f64 = rows.iter().map(|row| row.1.1).sum();
+    eprintln!(
+        "profile: {:.1} ms on the device in {} kernels",
+        all * 1e3,
+        rows.iter().map(|row| row.1.0).sum::<usize>()
+    );
+    for (what, (count, time)) in rows {
+        eprintln!(
+            "  {what:20} {count:7} runs {:9.2} ms {:5.1}%  {:7.1} us each",
+            time * 1e3,
+            100.0 * time / all,
+            time * 1e6 / count as f64
+        );
     }
 }
 

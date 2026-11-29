@@ -46,7 +46,7 @@ fn main() {
             state.pos(),
             SINGLE as f32 / started.elapsed().as_secs_f32()
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         llisp_runtime::gpu::print_profile();
     };
     single(&mut State::new(&model));
