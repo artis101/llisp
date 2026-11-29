@@ -109,7 +109,7 @@ const FP4: &str = include_str!("../kernels/cuda/fp4.cuh");
 
 /// Inputs to a tile of `mm.cu`, and so to a job of a tiled product.
 pub const TILE_PAIRS: usize = 32;
-const TILE_ROWS: usize = 64;
+const TILE_ROWS: usize = 128;
 const TILE_THREADS: usize = 256;
 
 /// Threads to a block of a kernel that works one value a thread.
