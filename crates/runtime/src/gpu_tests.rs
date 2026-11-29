@@ -626,7 +626,6 @@ fn iq3_xxs_matches_the_decoder() {
     generated_matrices(Format::Iq3Xxs);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn every_matrix_format_has_a_kernel() {
     let Some(gpu) = device() else {
@@ -738,7 +737,6 @@ fn real_matrix_weights_match_the_decoder() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn every_expert_format_has_a_kernel() {
     let Some(gpu) = device() else {
@@ -816,6 +814,49 @@ fn the_kernel_tables_are_ggml_s() {
         .map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap())
         .collect();
     assert_eq!(words, tables::IQ3XXS_GRID);
+}
+
+/// The numbers of a generated table, `... name[n] = { ... };`, in order.
+fn table_words(source: &str) -> Vec<u64> {
+    let body = &source[source.find("= {").unwrap() + 3..source.rfind("};").unwrap()];
+    body.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|v| !v.is_empty())
+        .map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap())
+        .collect()
+}
+
+/// The generated CUDA tables hold what quant::tables does: a 64-bit
+/// entry as two words, low word first, and IQ3_XXS's as single words.
+#[test]
+fn the_cuda_kernel_tables_are_ggml_s() {
+    use quant::tables;
+    for (source, want) in [
+        (
+            include_str!("../kernels/cuda/iq2_xxs_grid.cuh"),
+            &tables::IQ2XXS_GRID[..],
+        ),
+        (
+            include_str!("../kernels/cuda/iq2_xs_grid.cuh"),
+            &tables::IQ2XS_GRID[..],
+        ),
+        (
+            include_str!("../kernels/cuda/iq2_s_grid.cuh"),
+            &tables::IQ2S_GRID[..],
+        ),
+        (
+            include_str!("../kernels/cuda/iq1_s_grid.cuh"),
+            &tables::IQ1S_GRID[..],
+        ),
+    ] {
+        let entries: Vec<u64> = table_words(source)
+            .chunks_exact(2)
+            .map(|pair| pair[0] | pair[1] << 32)
+            .collect();
+        assert_eq!(entries, want);
+    }
+    let words = table_words(include_str!("../kernels/cuda/iq3_xxs_grid.cuh"));
+    let want: Vec<u64> = tables::IQ3XXS_GRID.iter().map(|&v| u64::from(v)).collect();
+    assert_eq!(words, want);
 }
 
 /// Each expert format on real weights from the model at LLISP_MODEL:

@@ -125,3 +125,84 @@ static __device__ __forceinline__ uint u16_at(const uchar *p) {
 static __device__ __forceinline__ float half_even(const uchar *p) {
     return half_bits(*(const ushort *)p);
 }
+
+// Four floats, as Metal's float4 holds them: CUDA's float4 with the few
+// operations the format kernels use, so that they read as the Metal ones.
+static __device__ __forceinline__ float4 operator+(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+static __device__ __forceinline__ float4 operator+(float4 a, float b) {
+    return make_float4(a.x + b, a.y + b, a.z + b, a.w + b);
+}
+
+static __device__ __forceinline__ float4 operator-(float4 a, float b) {
+    return make_float4(a.x - b, a.y - b, a.z - b, a.w - b);
+}
+
+static __device__ __forceinline__ float4 operator*(float4 a, float b) {
+    return make_float4(a.x * b, a.y * b, a.z * b, a.w * b);
+}
+
+static __device__ __forceinline__ float4 operator*(float a, float4 b) {
+    return b * a;
+}
+
+static __device__ __forceinline__ float dot(float4 a, float4 b) {
+    return (a.x * b.x + a.y * b.y) + (a.z * b.z + a.w * b.w);
+}
+
+// The four values from `x`, at any float boundary.
+static __device__ __forceinline__ float4 x4(const float *x) {
+    return make_float4(x[0], x[1], x[2], x[3]);
+}
+
+// Eight inputs from any float boundary.
+static __device__ __forceinline__ void x8(const float *x, float4 &lo, float4 &hi) {
+    lo = x4(x);
+    hi = x4(x + 4);
+}
+
+// Writes four values to out[0..4].
+static __device__ __forceinline__ void put4(float *out, float4 v) {
+    out[0] = v.x;
+    out[1] = v.y;
+    out[2] = v.z;
+    out[3] = v.w;
+}
+
+// The four bytes of `word`, low byte first, as unsigned values.
+static __device__ __forceinline__ float4 ubytes4(uint word) {
+    return make_float4((float)(word & 255u), (float)((word >> 8) & 255u),
+                       (float)((word >> 16) & 255u), (float)(word >> 24));
+}
+
+// The four bytes of `word`, low byte first, as signed values.
+static __device__ __forceinline__ float4 sbytes4(uint word) {
+    return make_float4((float)(signed char)word, (float)(signed char)(word >> 8),
+                       (float)(signed char)(word >> 16), (float)(signed char)(word >> 24));
+}
+
+// 0x01 in byte j for each bit j set of the low four of `bits`.
+static __device__ __forceinline__ uint byte_ones(uint bits) {
+    return ((bits & 15u) * 0x00204081u) & 0x01010101u;
+}
+
+// Four magnitudes, bytes from 1 to 127, as floats, byte j negated where
+// bit j of `bits` is set: -m is (m ^ 0xff) + 1 in a byte, and no byte
+// carries into the next.
+static __device__ __forceinline__ float4 signed4(uint magnitudes, uint bits) {
+    const uint ones = byte_ones(bits);
+    return sbytes4((magnitudes ^ (ones * 255u)) + ones);
+}
+
+// The full eight sign bits of an IQ2 sign index: the seven stored ones and
+// their parity on top (ggml's ksigns_iq2xs, without the table).
+static __device__ __forceinline__ uint iq2_signs(uint index) {
+    return index | (((uint)__popc(index) & 1u) << 7);
+}
+
+// The two IEEE halves of a 32-bit word, the low one first.
+static __device__ __forceinline__ float2 half_pair(uint word) {
+    return make_float2(half_bits(word & 0xffffu), half_bits(word >> 16));
+}

@@ -63,7 +63,6 @@ impl Matvec {
         }
     }
 
-    #[allow(dead_code)]
     const fn prelude(self, prelude: &'static str) -> Matvec {
         Matvec { prelude, ..self }
     }
@@ -87,10 +86,24 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::F16, include_str!("../kernels/cuda/f16.cu"), "matvec_f16").align(2).tiled(),
     Matvec::new(Format::F32, include_str!("../kernels/cuda/f32.cu"), "matvec_f32").align(4).tiled(),
     // MATVEC-KERNELS: one line per format, added with its kernel.
+    Matvec::new(Format::Q2_0, include_str!("../kernels/cuda/q2_0.cu"), "matvec_q2_0").align(2).tiled(),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
+    Matvec::new(Format::Mxfp4, include_str!("../kernels/cuda/mxfp4.cu"), "matvec_mxfp4").prelude(FP4).tiled(),
+    Matvec::new(Format::Iq1S, include_str!("../kernels/cuda/iq1_s.cu"), "matvec_iq1_s").prelude(include_str!("../kernels/cuda/iq1_s_grid.cuh")).align(2).tiled(),
+    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/cuda/iq2_xxs.cu"), "matvec_iq2_xxs").prelude(include_str!("../kernels/cuda/iq2_xxs_grid.cuh")).align(2).tiled(),
+    Matvec::new(Format::Iq2Xs, include_str!("../kernels/cuda/iq2_xs.cu"), "matvec_iq2_xs").prelude(include_str!("../kernels/cuda/iq2_xs_grid.cuh")).align(2).tiled(),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/cuda/iq2_s.cu"), "matvec_iq2_s").prelude(include_str!("../kernels/cuda/iq2_s_grid.cuh")).align(2).tiled(),
+    Matvec::new(Format::Q4K, include_str!("../kernels/cuda/q4_k.cu"), "matvec_q4_k").align(4).tiled(),
+    Matvec::new(Format::Q5K, include_str!("../kernels/cuda/q5_k.cu"), "matvec_q5_k").align(4).tiled(),
+    Matvec::new(Format::Q6K, include_str!("../kernels/cuda/q6_k.cu"), "matvec_q6_k").align(2).tiled(),
+    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/cuda/iq3_xxs.cu"), "matvec_iq3_xxs").prelude(include_str!("../kernels/cuda/iq3_xxs_grid.cuh")).align(2).tiled(),
 ];
 
 /// The kernel for batches, compiled after a format's own source.
 const MATMAT: &str = include_str!("../kernels/cuda/mm.cu");
+
+/// The E2M1 decode MXFP4 and NVFP4 share.
+const FP4: &str = include_str!("../kernels/cuda/fp4.cuh");
 
 /// Inputs to a tile of `mm.cu`, and so to a job of a tiled product.
 pub const TILE_PAIRS: usize = 32;
