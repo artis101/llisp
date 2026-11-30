@@ -157,7 +157,7 @@ static inline float4 halves4(uint2 words) {
 
 // `x` with element j negated where bit j of `bits` is set.
 static inline float4 flip4(float4 x, uint bits) {
-    return select(x, -x, (uint4(bits) & uint4(1, 2, 4, 8)) != 0u);
+    return as_type<float4>(as_type<uint4>(x) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
 }
 
 // The full eight sign bits of an IQ2 sign index: the seven stored ones and

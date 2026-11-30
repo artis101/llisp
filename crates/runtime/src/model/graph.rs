@@ -1517,7 +1517,6 @@ impl Model {
 /// `x`, so each score is the one the whole head gives, bit for bit. False
 /// when the kernel refuses the rows (weights it cannot start at a row);
 /// what was encoded then is written over by the whole head after it.
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn head_rows(
     batch: &mut crate::gpu::Batch<'_>,
@@ -1550,21 +1549,4 @@ fn head_rows(
         at += run;
     }
     true
-}
-
-/// NotImplemented on CUDA: no gathered head there yet. The whole head runs
-/// and the rows are picked out of it on the processor, which gives the
-/// same numbers and saves nothing.
-#[cfg(not(target_os = "macos"))]
-#[allow(clippy::too_many_arguments)]
-fn head_rows(
-    _batch: &mut crate::gpu::Batch<'_>,
-    _head: &super::accel::DevMatrix,
-    _rows: usize,
-    _cols: usize,
-    _ids: &[u32],
-    _x: (&Floats, usize),
-    _y: &Floats,
-) -> bool {
-    false
 }
