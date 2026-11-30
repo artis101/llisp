@@ -10,7 +10,8 @@
 //   buffer 3  MatvecParams
 //
 // It is dispatched as threadgroups of one SIMD group (32 threads) each,
-// one per row. The threads of a group share the row's blocks between them, lane
+// one per row, or per span of rows for a kernel built on MATVEC_JOB_SPAN.
+// The threads of a group share the row's blocks between them, lane
 // `i` taking blocks i, i + 32, ..., and the row's sum is their `simd_sum`.
 //
 // A kernel that reads the weights in words wider than a byte says so in
@@ -58,12 +59,27 @@ struct MatvecParams {
 //
 //   buffer 4  ids, as uints: the job table and the lists
 //   buffer 5  scales, one float per expert, multiplied into the product
-#define MATVEC_JOB \
-    const uint row = group.x % p.rows; \
+#define MATVEC_JOB MATVEC_JOB_IN(group.x % p.rows, group.x / p.rows)
+
+// The same for a kernel whose SIMD groups take `span` rows each: group g
+// takes the g % spans'th span of a job's rows, `span` of them (the last
+// span maybe fewer), of job g / spans. `row` is the span's first row and
+// `span_rows` how many it has. The kernel's entry in the MATVEC table
+// gives the span, and the dispatch is sized from it.
+#define MATVEC_JOB_SPAN(span) \
+    const uint spans_ = (p.rows + (span) - 1) / (span); \
+    if (p.jobs == NONE && group.x >= spans_) { \
+        return; \
+    } \
+    MATVEC_JOB_IN(group.x % spans_ * (span), group.x / spans_) \
+    const uint span_rows = min(uint(span), p.rows - row);
+
+#define MATVEC_JOB_IN(first, job_of) \
+    const uint row = (first); \
     uint expert = 0, turns = p.batch, entries = 0; \
     if (p.jobs != NONE) { \
         device const uint *table = ids + p.jobs; \
-        const uint job = group.x / p.rows; \
+        const uint job = (job_of); \
         if (job >= table[0]) { \
             return; \
         } \
@@ -129,6 +145,18 @@ static inline uint byte_ones(uint bits) {
 static inline float4 signed4(uint magnitudes, uint bits) {
     const uint ones = byte_ones(bits);
     return float4(as_type<char4>((magnitudes ^ (ones * 255u)) + ones));
+}
+
+// The four bytes of `word`, low first, as floats, exactly: each byte is
+// put in the mantissa of 2^23, and 2^23 taken off again. Cheaper on the
+// device than converting the bytes.
+static inline float4 bytes4(uint word) {
+    return as_type<float4>(((uint4(word) >> uint4(0, 8, 16, 24)) & 0xffu) | 0x4b000000u) - 8388608.0f;
+}
+
+// `x` with element j negated where bit j of `bits` is set.
+static inline float4 flip4(float4 x, uint bits) {
+    return select(x, -x, (uint4(bits) & uint4(1, 2, 4, 8)) != 0u);
 }
 
 // The full eight sign bits of an IQ2 sign index: the seven stored ones and

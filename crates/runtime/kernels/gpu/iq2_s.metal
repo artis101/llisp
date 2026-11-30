@@ -5,10 +5,17 @@
 // byte signs[4g + l], bit j for weight j. Scales as IQ2_XS. A weight is
 // d * (0.5 + s) * 0.25 * grid value * sign. Needs iq2_s_grid.metal.
 //
-// Lane k takes the eight weights from 8k of every block, so the 32 lanes
-// cover one block per step and none idles (sixteen to a lane measured no
-// faster here). The decode follows ggml's kernel_mul_mv_iq2_s_f32
-// (ggml-metal, mul_mv.metal, MIT).
+// Lane k of each half of the SIMD group takes the sixteen weights from
+// 16k, two eights that share their qh and scale bytes, so the 32 lanes
+// cover two blocks per step. The grid bytes become floats by the bytes4
+// trick and the signs negate the inputs (flip4), both in common.metal:
+// on this device those are cheaper than converting signed bytes, and the
+// time here goes to that arithmetic more than to memory. The decode
+// follows ggml's kernel_mul_mv_iq2_s_f32 (ggml-metal, mul_mv.metal, MIT).
+//
+// Each SIMD group takes four rows (MATVEC_SPAN, set in gpu.rs), a step's
+// inputs loaded once for all four: a row alone is too little work for a
+// SIMD group, and four of them measured fastest.
 
 kernel void matvec_iq2_s(device const uchar *w [[buffer(0)]],
                          device const float *x [[buffer(1)]],
@@ -18,29 +25,41 @@ kernel void matvec_iq2_s(device const uchar *w [[buffer(0)]],
                          device const float *scales [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          ushort lane [[thread_index_in_simdgroup]]) {
-    MATVEC_JOB
+    MATVEC_JOB_SPAN(MATVEC_SPAN)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 82;
-    const uint g = lane / 4;
-    const uint high = 8 - 2 * (lane % 4);
-    const uint nibble = 4 * ((lane / 2) % 2);
     device const uchar *r = w + ulong(row) * row_bytes;
     MATVEC_EACH
-        float sum = 0.0f;
-        device const float *xb = x + 8 * lane;
-        for (uint b = 0; b < blocks; b++, xb += 256) {
-            float4 lo, hi;
-            x8(xb, lo, hi);
-            device const uchar *block = r + b * 82;
-            const uint index = block[2 + lane] | ((uint(block[66 + g]) << high) & 0x300u);
-            const uint2 grid = iq2s_grid[index];
-            const uint signs = block[34 + lane];
-            const uint s = (block[74 + g] >> nibble) & 15u;
-            const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
-            sum += half_even(block) * (0.5f + float(s)) * part;
+        float sum[MATVEC_SPAN];
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            sum[i] = 0.0f;
         }
-        sum *= 0.25f;
-        write_row(y, row_scale, row, sum, lane);
+        const uint k = lane % 16;
+        for (uint b = lane / 16; b < blocks; b += 2) {
+            device const float *xs = x + 256 * b + 16 * k;
+            float4 x0, x1, x2, x3;
+            x8(xs, x0, x1);
+            x8(xs + 8, x2, x3);
+            for (uint i = 0; i < MATVEC_SPAN; i++) {
+                if (i < span_rows) {
+                    device const uchar *block = r + i * row_bytes + b * 82;
+                    const uint qs = u16_at(block + 2 + 2 * k);
+                    const uint signs = u16_at(block + 34 + 2 * k);
+                    const uint qh = uint(block[66 + k / 2]) >> (4 * (k % 2));
+                    const uint2 g0 = iq2s_grid[(qs & 255u) | ((qh << 8) & 0x300u)];
+                    const uint2 g1 = iq2s_grid[(qs >> 8) | ((qh << 6) & 0x300u)];
+                    const uint s = (block[74 + k / 2] >> (4 * (k % 2))) & 15u;
+                    const float part = dot(flip4(x0, signs), bytes4(g0.x)) + dot(flip4(x1, signs >> 4), bytes4(g0.y))
+                                     + dot(flip4(x2, signs >> 8), bytes4(g1.x)) + dot(flip4(x3, signs >> 12), bytes4(g1.y));
+                    sum[i] += half_even(block) * (0.5f + float(s)) * part;
+                }
+            }
+        }
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            if (i < span_rows) {
+                write_row(y, row_scale, row + i, sum[i] * 0.25f, lane);
+            }
+        }
     MATVEC_END
 }
 

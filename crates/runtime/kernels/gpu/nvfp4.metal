@@ -7,6 +7,10 @@
 // Eight lanes share a block, lane k of them half a run: run k / 2, bytes
 // 4 (k % 2) to 4 (k % 2) + 3, read as one word. After ggml's
 // kernel_mul_mv_nvfp4_f32 (ggml-metal, MIT).
+//
+// Each SIMD group takes four rows (MATVEC_SPAN, set in gpu.rs), a step's
+// inputs loaded once for all four: a row alone is too little work for a
+// SIMD group, and four of them measured fastest.
 
 // Half of what a UE4M3 byte stands for, with ggml's quirks: 0x00 and 0x7f
 // are zero, the top bit is ignored, and so 0xff is 240.
@@ -25,24 +29,35 @@ kernel void matvec_nvfp4(device const uchar *w [[buffer(0)]],
                          device const float *scales [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
                          ushort lane [[thread_index_in_simdgroup]]) {
-    MATVEC_JOB
+    MATVEC_JOB_SPAN(MATVEC_SPAN)
     const uint blocks = p.cols / 64;
     const uint row_bytes = blocks * 36;
     const uint k = lane % 8;
     const uint run = k / 2;
     device const uchar *r = w + ulong(row) * row_bytes;
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[MATVEC_SPAN];
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 8; b < blocks; b += 4) {
             device const float *xb = x + 64 * b + 16 * run + 4 * (k % 2);
             const float4 lo = float4(*(device const packed_float4 *)xb);
             const float4 hi = float4(*(device const packed_float4 *)(xb + 8));
-            device const uchar *block = r + b * 36;
-            const uint q = *(device const uint *)(block + 4 + 4 * k);
-            const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
-            sum += ue4m3_half(block[run]) * (part * E2M1_UNSCALE);
+            for (uint i = 0; i < MATVEC_SPAN; i++) {
+                if (i < span_rows) {
+                    device const uchar *block = r + i * row_bytes + b * 36;
+                    const uint q = *(device const uint *)(block + 4 + 4 * k);
+                    const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
+                    sum[i] += ue4m3_half(block[run]) * (part * E2M1_UNSCALE);
+                }
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            if (i < span_rows) {
+                write_row(y, row_scale, row + i, sum[i], lane);
+            }
+        }
     MATVEC_END
 }
 

@@ -58,6 +58,10 @@ struct Matvec {
     /// Whether the source has a `decode16`, which the kernel for batches
     /// (`mm.metal`) is built on.
     tiled: bool,
+    /// Rows each SIMD group takes (`MATVEC_SPAN` in its source, for
+    /// `MATVEC_JOB_SPAN`): more than one where a row is too little work
+    /// for one SIMD group.
+    span: usize,
 }
 
 impl Matvec {
@@ -70,7 +74,12 @@ impl Matvec {
             name,
             align: 1,
             tiled: false,
+            span: 1,
         }
+    }
+
+    const fn span(self, span: usize) -> Matvec {
+        Matvec { span, ..self }
     }
 
     const fn prelude(self, prelude: &'static str) -> Matvec {
@@ -97,13 +106,13 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::F32, include_str!("../kernels/gpu/f32.metal"), "matvec_f32").align(4).tiled(),
     Matvec::new(Format::Bf16, include_str!("../kernels/gpu/bf16.metal"), "matvec_bf16").align(2).tiled(),
     // MATVEC-KERNELS: one line per format, added with its shader.
-    Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2).tiled(),
-    Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
-    Matvec::new(Format::Mxfp4, include_str!("../kernels/gpu/mxfp4.metal"), "matvec_mxfp4").prelude(FP4).tiled(),
-    Matvec::new(Format::Iq1S, include_str!("../kernels/gpu/iq1_s.metal"), "matvec_iq1_s").prelude(include_str!("../kernels/gpu/iq1_s_grid.metal")).align(2).tiled(),
-    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2).tiled(),
-    Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2).tiled(),
-    Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2).tiled(),
+    Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2).span(4).tiled(),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4).span(4).tiled(),
+    Matvec::new(Format::Mxfp4, include_str!("../kernels/gpu/mxfp4.metal"), "matvec_mxfp4").prelude(FP4).span(4).tiled(),
+    Matvec::new(Format::Iq1S, include_str!("../kernels/gpu/iq1_s.metal"), "matvec_iq1_s").prelude(include_str!("../kernels/gpu/iq1_s_grid.metal")).align(2).span(4).tiled(),
+    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/gpu/iq2_xxs.metal"), "matvec_iq2_xxs").prelude(include_str!("../kernels/gpu/iq2_xxs_grid.metal")).align(2).span(4).tiled(),
+    Matvec::new(Format::Iq2Xs, include_str!("../kernels/gpu/iq2_xs.metal"), "matvec_iq2_xs").prelude(include_str!("../kernels/gpu/iq2_xs_grid.metal")).align(2).span(4).tiled(),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/gpu/iq2_s.metal"), "matvec_iq2_s").prelude(include_str!("../kernels/gpu/iq2_s_grid.metal")).align(2).span(4).tiled(),
     Matvec::new(Format::Q4K, include_str!("../kernels/gpu/q4_k.metal"), "matvec_q4_k").align(4).tiled(),
     Matvec::new(Format::Q5K, include_str!("../kernels/gpu/q5_k.metal"), "matvec_q5_k").align(4).tiled(),
     Matvec::new(Format::Q6K, include_str!("../kernels/gpu/q6_k.metal"), "matvec_q6_k").align(2).tiled(),
@@ -381,8 +390,9 @@ unsafe impl Sync for Gpu {}
 pub struct Gpu {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Each format's pipeline and the alignment its weights need.
-    matvec: HashMap<Format, (Pipeline, usize)>,
+    /// Each format's pipeline, the alignment its weights need and the
+    /// rows each of its SIMD groups takes.
+    matvec: HashMap<Format, (Pipeline, usize, usize)>,
     /// The kernel for batches, for each format it is built for.
     matmat: HashMap<Format, Pipeline>,
     /// The same in half precision, when the device was opened with it.
@@ -434,7 +444,10 @@ impl Gpu {
             let mut matmat = HashMap::new();
             let mut matmat_half = HashMap::new();
             for kernel in MATVEC {
-                let source = format!("{}\n{}", kernel.prelude, kernel.source);
+                let source = format!(
+                    "#define MATVEC_SPAN {}\n{}\n{}",
+                    kernel.span, kernel.prelude, kernel.source
+                );
                 let pipeline = compile(&device, &source, kernel.name)?;
                 if pipeline.threadExecutionWidth() != LANES {
                     return Err(failed(
@@ -442,7 +455,7 @@ impl Gpu {
                         "this device's SIMD groups are not 32 wide",
                     ));
                 }
-                matvec.insert(kernel.format, (pipeline, kernel.align));
+                matvec.insert(kernel.format, (pipeline, kernel.align, kernel.span));
                 if kernel.tiled {
                     let source = format!("{source}\n{MATMAT}");
                     matmat.insert(kernel.format, compile(&device, &source, "matmat")?);
@@ -677,7 +690,7 @@ impl Batch<'_> {
         let what = format.name();
         let (matrix, at) = weights;
         let gpu = self.gpu;
-        let Some((pipeline, align)) = gpu.matvec.get(&format) else {
+        let Some((pipeline, align, span)) = gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a Metal kernel for this weight format",
             ));
@@ -794,7 +807,7 @@ impl Batch<'_> {
         }
         let (grid, threads) = match tiles {
             Some(_) => ((rows.div_ceil(TILE_ROWS), jobs), TILE_THREADS),
-            None => ((rows * jobs, 1), LANES),
+            None => ((rows.div_ceil(*span) * jobs, 1), LANES),
         };
         self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize {

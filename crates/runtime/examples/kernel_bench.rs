@@ -8,9 +8,14 @@
 //! are real experts from the model at LLISP_MODEL when it is set, generated
 //! blocks otherwise. Formats named (as ggml names them) limit it to those. Prints the time of one batch (commit and wait
 //! included, smallest and median), the time of eight products inside a
-//! batch of ten times eight (its median over ten), and the weight bytes
+//! batch of ten times eight (its smallest and median over ten), and the weight bytes
 //! read per second at each, and the median time of a batch of eight
 //! one-row products, which is about what any batch costs.
+//!
+//! With LLISP_BENCH_JOBS set, each batch of eight is one dispatch through
+//! a job table, as the engine sends a position's experts. With
+//! LLISP_BENCH_CHECK set, it also checks that the job table gives exactly
+//! what the eight plain products give, at several row counts.
 //!
 //! Then the attention formats (Q4_K, Q5_K, Q6_K, IQ3_XXS) at the attention
 //! projections' shapes, one product to a batch and ten to a batch, and the
@@ -35,7 +40,7 @@ mod bench {
 
     use llisp_runtime::{
         gguf::Gguf,
-        gpu::{Floats, Gpu, Weights},
+        gpu::{Chosen, Floats, Gpu, Shape, Weights},
         quant::{self, Format},
     };
 
@@ -125,10 +130,49 @@ mod bench {
         runs: usize,
     ) -> Vec<f64> {
         let mut times = Vec::with_capacity(runs);
+        // LLISP_BENCH_JOBS: the eight products as the engine sends them
+        // for one position, one dispatch through a job table.
+        let table = std::env::var_os("LLISP_BENCH_JOBS").map(|_| {
+            let lists = 1 + 3 * PRODUCTS;
+            let mut words = vec![PRODUCTS as u32];
+            for slot in 0..PRODUCTS {
+                words.extend([slot as u32, 1, (lists + slot) as u32]);
+            }
+            words.extend((0..PRODUCTS as u32).collect::<Vec<_>>());
+            let mut t = gpu.floats(words.len()).unwrap();
+            for (to, from) in t.get_mut().iter_mut().zip(&words) {
+                *to = f32::from_bits(*from);
+            }
+            let mut scales = gpu.floats(PRODUCTS).unwrap();
+            scales.set(&[1.0; PRODUCTS]);
+            (t, scales)
+        });
         for _ in 0..runs {
             let start = Instant::now();
             let mut batch = gpu.batch().unwrap();
             for _ in 0..repeat {
+                if let Some((t, scales)) = &table {
+                    let shape = Shape {
+                        batch: 1,
+                        x_step: 0,
+                        y_step: 0,
+                        tiled: false,
+                        row_stride: 0,
+                        fan: (1, 0),
+                        chosen: Some(Chosen {
+                            used: PRODUCTS,
+                            x_stride: 0,
+                            expert_bytes: bytes,
+                            experts: PRODUCTS,
+                            table: (t, 0, PRODUCTS),
+                            scales: (scales, 0),
+                        }),
+                    };
+                    batch
+                        .products(format, (w, 0), rows, cols, 1.0, (x, 0), (y, 0), &shape)
+                        .unwrap();
+                    continue;
+                }
                 for slot in 0..PRODUCTS {
                     batch
                         .matvec(
@@ -149,6 +193,177 @@ mod bench {
         }
         times.sort_by(f64::total_cmp);
         times
+    }
+
+    /// LLISP_BENCH_CHECK: the eight products through a job table give
+    /// exactly what eight plain products give, for every row count up
+    /// to a few spans and for the whole matrix.
+    fn same_through_jobs(
+        gpu: &Gpu,
+        format: Format,
+        w: &Weights,
+        bytes: usize,
+        cols: usize,
+        x: &Floats,
+    ) {
+        let lists = 1 + 3 * PRODUCTS;
+        let mut words = vec![PRODUCTS as u32];
+        for slot in 0..PRODUCTS {
+            words.extend([slot as u32, 1, (lists + slot) as u32]);
+        }
+        words.extend(0..PRODUCTS as u32);
+        let mut t = gpu.floats(words.len()).unwrap();
+        for (to, from) in t.get_mut().iter_mut().zip(&words) {
+            *to = f32::from_bits(*from);
+        }
+        let mut scales = gpu.floats(PRODUCTS).unwrap();
+        scales.set(&[1.0; PRODUCTS]);
+        for rows in (1..=9).chain([37, ROWS]) {
+            let mut plain = gpu.floats(PRODUCTS * rows + 1).unwrap();
+            let mut jobs = gpu.floats(PRODUCTS * rows + 1).unwrap();
+            plain.get_mut().fill(f32::NAN);
+            jobs.get_mut().fill(f32::NAN);
+            let mut batch = gpu.batch().unwrap();
+            for slot in 0..PRODUCTS {
+                batch
+                    .matvec(
+                        format,
+                        w,
+                        slot * bytes,
+                        rows,
+                        cols,
+                        1.0,
+                        (x, 0),
+                        (&plain, slot * rows),
+                    )
+                    .unwrap();
+            }
+            let shape = Shape {
+                batch: 1,
+                x_step: 0,
+                y_step: 0,
+                tiled: false,
+                row_stride: 0,
+                fan: (1, 0),
+                chosen: Some(Chosen {
+                    used: PRODUCTS,
+                    x_stride: 0,
+                    expert_bytes: bytes,
+                    experts: PRODUCTS,
+                    table: (&t, 0, PRODUCTS),
+                    scales: (&scales, 0),
+                }),
+            };
+            batch
+                .products(format, (w, 0), rows, cols, 1.0, (x, 0), (&jobs, 0), &shape)
+                .unwrap();
+            batch.run().unwrap();
+            let (a, b) = (plain.get(), jobs.get());
+            assert!(
+                a[..PRODUCTS * rows].iter().all(|v| v.is_finite()),
+                "{}: plain left a row",
+                format.name()
+            );
+            assert!(
+                a[PRODUCTS * rows].is_nan() && b[PRODUCTS * rows].is_nan(),
+                "{}: wrote past",
+                format.name()
+            );
+            assert!(
+                a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "{}: {rows} rows differ through a job table",
+                format.name()
+            );
+        }
+        // Three positions, each with all eight experts and its own input:
+        // every job has three pairs.
+        let positions = 3;
+        let mut words = vec![PRODUCTS as u32];
+        for slot in 0..PRODUCTS {
+            words.extend([
+                slot as u32,
+                positions as u32,
+                (lists + positions * slot) as u32,
+            ]);
+        }
+        for slot in 0..PRODUCTS {
+            words.extend((0..positions).map(|p| (p * PRODUCTS + slot) as u32));
+        }
+        let mut t = gpu.floats(words.len()).unwrap();
+        for (to, from) in t.get_mut().iter_mut().zip(&words) {
+            *to = f32::from_bits(*from);
+        }
+        let mut xs = gpu.floats(positions * cols).unwrap();
+        let input: Vec<f32> = noise(positions * cols, 9)
+            .iter()
+            .map(|&b| (f32::from(b) - 127.5) / 128.0)
+            .collect();
+        xs.set(&input);
+        for rows in [5, 37, ROWS] {
+            let len = positions * PRODUCTS * rows;
+            let mut plain = gpu.floats(len).unwrap();
+            let mut jobs = gpu.floats(len).unwrap();
+            plain.get_mut().fill(f32::NAN);
+            jobs.get_mut().fill(f32::NAN);
+            let mut batch = gpu.batch().unwrap();
+            for p in 0..positions {
+                for slot in 0..PRODUCTS {
+                    batch
+                        .matvec(
+                            format,
+                            w,
+                            slot * bytes,
+                            rows,
+                            cols,
+                            1.0,
+                            (&xs, p * cols),
+                            (&plain, (p * PRODUCTS + slot) * rows),
+                        )
+                        .unwrap();
+                }
+            }
+            let shape = Shape {
+                batch: positions,
+                x_step: cols,
+                y_step: PRODUCTS * rows,
+                tiled: false,
+                row_stride: 0,
+                fan: (1, 0),
+                chosen: Some(Chosen {
+                    used: PRODUCTS,
+                    x_stride: 0,
+                    expert_bytes: bytes,
+                    experts: PRODUCTS,
+                    table: (&t, 0, PRODUCTS),
+                    scales: (&scales, 0),
+                }),
+            };
+            batch
+                .products(
+                    format,
+                    (w, 0),
+                    rows,
+                    cols,
+                    1.0,
+                    (&xs, 0),
+                    (&jobs, 0),
+                    &shape,
+                )
+                .unwrap();
+            batch.run().unwrap();
+            let (a, b) = (plain.get(), jobs.get());
+            assert!(
+                a.iter().all(|v| v.is_finite()),
+                "{}: plain left a row",
+                format.name()
+            );
+            assert!(
+                a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "{}: {rows} rows of {positions} positions differ through a job table",
+                format.name()
+            );
+        }
+        println!("{}: job table matches plain products", format.name());
     }
 
     pub fn main() {
@@ -180,8 +395,16 @@ mod bench {
             empty[runs / 2]
         );
         println!(
-            "{:<8} {:>9} {:>10} {:>10} {:>9} {:>10} {:>9} {:>9}  weights",
-            "format", "MB/batch", "min ms", "median ms", "GB/s", "in 10x ms", "GB/s", "1-row ms"
+            "{:<8} {:>9} {:>10} {:>10} {:>9} {:>10} {:>10} {:>9} {:>9}  weights",
+            "format",
+            "MB/batch",
+            "min ms",
+            "median ms",
+            "GB/s",
+            "10x min",
+            "10x median",
+            "GB/s",
+            "1-row ms"
         );
 
         for format in FORMATS {
@@ -222,13 +445,17 @@ mod bench {
             // Eight products of one row: what a batch costs with next to
             // no work in it.
             let tiny = time(&gpu, format, &w, bytes, (1, cols), &x, &y, 1, runs);
+            if std::env::var_os("LLISP_BENCH_CHECK").is_some() {
+                same_through_jobs(&gpu, format, &w, bytes, cols, &x);
+            }
             println!(
-                "{:<8} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.3} {:>9.1} {:>9.3}  {from}",
+                "{:<8} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.4} {:>10.4} {:>9.1} {:>9.3}  {from}",
                 format.name(),
                 total / 1e6,
                 one[0],
                 one[runs / 2],
                 total / one[runs / 2] / 1e6,
+                long[0] / LONG as f64,
                 amortized,
                 total / amortized / 1e6,
                 tiny[runs / 2],

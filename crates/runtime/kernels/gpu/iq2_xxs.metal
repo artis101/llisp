@@ -9,7 +9,12 @@
 // bytes are one word, and the group's sign and scale word is read by two
 // lanes instead of four. The 32 lanes cover two blocks per step. The
 // group's sum is scaled once, and the 0.25 once per row, as in ggml's
-// kernel_mul_mv_iq2_xxs_f32 (ggml-metal, mul_mv.metal, MIT).
+// kernel_mul_mv_iq2_xxs_f32 (ggml-metal, mul_mv.metal, MIT). Grid bytes
+// and signs as in iq2_s.metal (bytes4, flip4).
+//
+// Each SIMD group takes four rows (MATVEC_SPAN, set in gpu.rs), a step's
+// inputs loaded once for all four: a row alone is too little work for a
+// SIMD group, and four of them measured fastest.
 //
 // decode16's sixteen weights are those ggml's dequantize_iq2_xxs (ggml-
 // metal, dequantize.h, MIT) gives for one `il`, multiplied as iq2_xxs_block
@@ -23,34 +28,44 @@ kernel void matvec_iq2_xxs(device const uchar *w [[buffer(0)]],
                            device const float *scales [[buffer(5)]],
                            uint3 group [[threadgroup_position_in_grid]],
                            ushort lane [[thread_index_in_simdgroup]]) {
-    MATVEC_JOB
+    MATVEC_JOB_SPAN(MATVEC_SPAN)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 66;
     const uint side = lane % 2;
     const uint s = (lane / 2) % 8;
+    const uint shift = 14 * side;
     device const uchar *r = w + ulong(row) * row_bytes;
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[MATVEC_SPAN];
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 16; b < blocks; b += 2) {
             device const float *xb = x + 256 * b + 32 * s + 16 * side;
             float4 x0, x1, x2, x3;
             x8(xb, x0, x1);
             x8(xb + 8, x2, x3);
-            device const uchar *block = r + b * 66;
-            device const uchar *q = block + 2 + 8 * s;
-            const uint idx = u16_at(q + 2 * side);
-            const uint aux = u16_at(q + 4) | (u16_at(q + 6) << 16);
-            const uint2 g0 = iq2xxs_grid[idx & 255u];
-            const uint2 g1 = iq2xxs_grid[idx >> 8];
-            const uint shift = 14 * side;
-            const uint s0 = iq2_signs((aux >> shift) & 127u);
-            const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
-            const float part = dot(x0, signed4(g0.x, s0)) + dot(x1, signed4(g0.y, s0 >> 4))
-                             + dot(x2, signed4(g1.x, s1)) + dot(x3, signed4(g1.y, s1 >> 4));
-            sum += half_even(block) * (0.5f + float(aux >> 28)) * part;
+            for (uint i = 0; i < MATVEC_SPAN; i++) {
+                if (i < span_rows) {
+                    device const uchar *block = r + i * row_bytes + b * 66;
+                    device const uchar *q = block + 2 + 8 * s;
+                    const uint idx = u16_at(q + 2 * side);
+                    const uint aux = u16_at(q + 4) | (u16_at(q + 6) << 16);
+                    const uint2 g0 = iq2xxs_grid[idx & 255u];
+                    const uint2 g1 = iq2xxs_grid[idx >> 8];
+                    const uint s0 = iq2_signs((aux >> shift) & 127u);
+                    const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
+                    const float part = dot(flip4(x0, s0), bytes4(g0.x)) + dot(flip4(x1, s0 >> 4), bytes4(g0.y))
+                                     + dot(flip4(x2, s1), bytes4(g1.x)) + dot(flip4(x3, s1 >> 4), bytes4(g1.y));
+                    sum[i] += half_even(block) * (0.5f + float(aux >> 28)) * part;
+                }
+            }
         }
-        sum *= 0.25f;
-        write_row(y, row_scale, row, sum, lane);
+        for (uint i = 0; i < MATVEC_SPAN; i++) {
+            if (i < span_rows) {
+                write_row(y, row_scale, row + i, sum[i] * 0.25f, lane);
+            }
+        }
     MATVEC_END
 }
 
