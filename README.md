@@ -192,9 +192,11 @@ Each of these is a type or a test, not a convention.
   it first (288 halved the time on 23 test questions with every answer
   still right), and `LLISP_IMAGE_EXPERTS` has an image's positions
   choose fewer experts (4 kept every answer; 1 did not). The model's file is pinned in memory. On
-  Linux the same graph runs in CUDA kernels: on a Jetson Orin NX about 13
-  positions a second one at a time, 11 at 1,000 positions, and 45 in
-  batches, and the image projector takes about 5 s for a 1280x720 frame.
+  Linux the same graph runs in CUDA kernels: on a Jetson Orin NX, at its
+  stock clocks, about 14 positions a second one at a time, 11 at 1,000
+  positions, and 45 in batches, and the image projector takes about 5 s
+  for a 1280x720 frame. Those kernels are bound by the instructions the
+  exact arithmetic takes, not by memory.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 91 of 98 positions of a chat prompt,
   where llama.cpp's own two runs of it differ by as much. The decoders,
