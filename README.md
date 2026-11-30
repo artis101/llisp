@@ -1,4 +1,7 @@
-<img src="docs/logo.svg" alt="LLisp" width="328">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+  <img src="docs/logo.svg" alt="LLisp" width="240">
+</picture>
 
 # LLisp
 
