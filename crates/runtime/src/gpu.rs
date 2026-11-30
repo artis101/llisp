@@ -213,15 +213,22 @@ struct MatvecParams {
 /// The kernels of `graph.metal`, by name.
 const GRAPH: &[&str] = &[
     "norm_rows",
+    "head_norms",
     "norm_wide",
+    "norm_wides",
     "depth_mix",
+    "depth_mix_plus",
     "control_down",
+    "control_downs",
     "control",
+    "controls",
     "conv",
+    "conv_pair",
     "conv_keep",
     "store_kv",
     "attend_scores",
     "attend_weights",
+    "attend_softmax",
     "attend_values",
     "attend_gate",
     "softcap",
@@ -229,6 +236,7 @@ const GRAPH: &[&str] = &[
     "bucket",
     "situ_at",
     "weighted_sum_at",
+    "weighted_sum_conv",
 ];
 
 /// The kernels of `vit.metal`, the vision encoder's steps, by name. They
@@ -956,16 +964,17 @@ impl Batch<'_> {
             depth,
         };
         match grid {
-            // `control_down` takes DOWN_THREADS to a row.
-            Grid::Groups(groups) if kernel == "control_down" => self
+            // `control_down` takes DOWN_THREADS to a row, and so does
+            // `control_downs`.
+            Grid::Groups(groups) if kernel.starts_with("control_down") => self
                 .encoder
                 .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(8 * LANES)),
             Grid::Groups(groups) => self
                 .encoder
                 .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(LANES)),
             // `depth_mix` takes as many threads as it can, a multiple of
-            // 256 up to MIX_THREADS.
-            Grid::Wide { groups, .. } if kernel == "depth_mix" => {
+            // 256 up to MIX_THREADS, and so does `depth_mix_plus`.
+            Grid::Wide { groups, .. } if kernel.starts_with("depth_mix") => {
                 let most = pipeline.maxTotalThreadsPerThreadgroup().min(1024) / 256 * 256;
                 self.encoder
                     .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(most.max(256)))
@@ -985,8 +994,9 @@ impl Batch<'_> {
                 );
             }
             Grid::Threads(threads) => {
-                // `control` takes CONTROL_SPLIT threads to a value.
-                let threads = if kernel == "control" {
+                // `control` and `controls` take CONTROL_SPLIT threads to a
+                // value.
+                let threads = if kernel == "control" || kernel == "controls" {
                     4 * threads
                 } else {
                     threads

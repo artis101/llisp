@@ -62,14 +62,13 @@ struct NormParams {
     uint post;
 };
 
-kernel void norm_rows(device float *m [[buffer(0)]],
-                      device const float *c [[buffer(1)]],
-                      constant NormParams &p [[buffer(4)]],
-                      constant Spread &sp [[buffer(5)]],
-                      uint3 group [[threadgroup_position_in_grid]],
-                      ushort lane [[thread_index_in_simdgroup]]) {
-    POSITION(group.z)
-    const uint at = group.x * p.n;
+// One row, by one SIMD group; `m` is the position's already.
+static inline void norm_row(device float *m,
+                            device const float *c,
+                            constant NormParams &p,
+                            uint row,
+                            ushort lane) {
+    const uint at = row * p.n;
     float sum = 0.0f;
     for (uint i = lane; i < p.n; i += LANES) {
         float v = m[p.src + at + i];
@@ -95,23 +94,80 @@ kernel void norm_rows(device float *m [[buffer(0)]],
     }
 }
 
+kernel void norm_rows(device float *m [[buffer(0)]],
+                      device const float *c [[buffer(1)]],
+                      constant NormParams &p [[buffer(4)]],
+                      constant Spread &sp [[buffer(5)]],
+                      uint3 group [[threadgroup_position_in_grid]],
+                      ushort lane [[thread_index_in_simdgroup]]) {
+    POSITION(group.z)
+    norm_row(m, c, p, group.x, lane);
+}
+
+// The per-head norms of a layer's q, k, v and rel, four runs of
+// `norm_rows`, as one: a SIMD group for each row of any of them, which does
+// for it what `norm_rows` does. The rows of k and v, once normalized, also
+// join the cache as `store_kv` puts them there (buffers 2 and 3), so that
+// a layer takes one run for all of it and not five.
+
+struct HeadsParams {
+    NormParams part[4];     // q, k, v, rel
+    uint kv;                // the rows of k, and of v, are kv floats
+    uint pos;               // the batch's first position
+    uint cap;               // positions the caches have room for
+};
+
+kernel void head_norms(device float *m [[buffer(0)]],
+                       device const float *c [[buffer(1)]],
+                       device half *keys [[buffer(2)]],
+                       device half *values [[buffer(3)]],
+                       constant HeadsParams &p [[buffer(4)]],
+                       constant Spread &sp [[buffer(5)]],
+                       uint3 group [[threadgroup_position_in_grid]],
+                       ushort lane [[thread_index_in_simdgroup]]) {
+    POSITION(group.z)
+    uint row = group.x;
+    uint which = 0;
+    while (which < 3 && row >= p.part[which].rows) {
+        row -= p.part[which].rows;
+        which++;
+    }
+    constant NormParams &part = p.part[which];
+    if (row >= part.rows) {
+        return;
+    }
+    norm_row(m, c, part, row, lane);
+    if (which == 1 || which == 2) {
+        // What this lane just wrote, as halves: the floats `store_kv`
+        // would read.
+        const ulong pos = p.pos + group.z;
+        const uint at = row * part.n;
+        for (uint i = lane; i < part.n; i += LANES) {
+            const half h = half(m[part.dst + at + i]);
+            if (which == 1) {
+                keys[pos * p.kv + at + i] = h;
+            } else {
+                values[ulong(at + i) * p.cap + pos] = h;
+            }
+        }
+    }
+}
+
 // The same for one long row, spread over a whole threadgroup: a SIMD
 // group can only add up its own 32 lanes, so each writes its part to
 // memory the threadgroup shares and every thread adds the parts.
 
 #define WIDE_GROUPS 16
 
-kernel void norm_wide(device float *m [[buffer(0)]],
-                      device const float *c [[buffer(1)]],
-                      constant NormParams &p [[buffer(4)]],
-                      constant Spread &sp [[buffer(5)]],
-                      uint3 group [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]],
-                      ushort lane [[thread_index_in_simdgroup]],
-                      ushort sg [[simdgroup_index_in_threadgroup]],
-                      ushort groups [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[WIDE_GROUPS];
-    POSITION(group.z)
+// The row of `p`, by the whole threadgroup; `m` is the position's already.
+static inline void norm_long(device float *m,
+                             device const float *c,
+                             constant NormParams &p,
+                             threadgroup float *part,
+                             uint tid,
+                             ushort lane,
+                             ushort sg,
+                             ushort groups) {
     const uint threads = uint(groups) * LANES;
     float sum = 0.0f;
     for (uint i = tid; i < p.n; i += threads) {
@@ -146,6 +202,91 @@ kernel void norm_wide(device float *m [[buffer(0)]],
     }
 }
 
+kernel void norm_wide(device float *m [[buffer(0)]],
+                      device const float *c [[buffer(1)]],
+                      constant NormParams &p [[buffer(4)]],
+                      constant Spread &sp [[buffer(5)]],
+                      uint3 group [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]],
+                      ushort sg [[simdgroup_index_in_threadgroup]],
+                      ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[WIDE_GROUPS];
+    POSITION(group.z)
+    norm_long(m, c, p, part, tid, lane, sg, groups);
+}
+
+// What `norm_wide` does as gpu.rs runs it, with 256 threads, by a
+// threadgroup of any multiple of 256, every thread of which calls it: the
+// first 256 add up the squares as those 256 do, and all of them write.
+#define NORM_THREADS 256
+
+static inline void norm_as_wide(device float *m,
+                                device const float *c,
+                                constant NormParams &p,
+                                threadgroup float *part,
+                                uint tid,
+                                ushort lane,
+                                uint threads) {
+    if (tid < NORM_THREADS) {
+        float sum = 0.0f;
+        for (uint i = tid; i < p.n; i += NORM_THREADS) {
+            float v = m[p.src + i];
+            if (p.pre != NONE) {
+                v *= c[p.pre + i];
+            }
+            sum += v * v;
+        }
+        const float mine = simd_sum(sum);
+        if (lane == 0) {
+            part[tid / LANES] = mine;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = 0.0f;
+    for (uint g = 0; g < NORM_THREADS / LANES; g++) {
+        total += part[g];
+    }
+    const float scale = p.mode == 0
+        ? 1.0f / sqrt(total / float(p.n) + p.eps)
+        : (1.0f / max(sqrt(total), p.eps)) * p.eps;
+    for (uint i = tid; i < p.n; i += threads) {
+        float v = m[p.src + i];
+        if (p.pre != NONE) {
+            v *= c[p.pre + i];
+        }
+        v *= scale;
+        if (p.post != NONE) {
+            v *= c[p.post + i];
+        }
+        m[p.dst + i] = v;
+    }
+}
+
+// Up to three long rows at once, the three inputs of a layer's attention:
+// a threadgroup for each, which does what `norm_wide` does for it.
+
+struct WidesParams {
+    NormParams part[3];
+};
+
+kernel void norm_wides(device float *m [[buffer(0)]],
+                       device const float *c [[buffer(1)]],
+                       constant WidesParams &p [[buffer(4)]],
+                       constant Spread &sp [[buffer(5)]],
+                       uint3 group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       ushort lane [[thread_index_in_simdgroup]],
+                       ushort sg [[simdgroup_index_in_threadgroup]],
+                       ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[WIDE_GROUPS];
+    if (group.x >= 3) {
+        return;
+    }
+    POSITION(group.z)
+    norm_long(m, c, p.part[group.x], part, tid, lane, sg, groups);
+}
+
 // ---------------------------------------------------------------------
 // Attention over depth. One threadgroup per query. Each of up to 8
 // states is `e` floats in m, normalized already but for the last, which
@@ -172,23 +313,21 @@ struct MixParams {
 #define MIX_THREADS 1024
 #define MIX_PART 256
 
-kernel void depth_mix(device float *m [[buffer(0)]],
-                      device const float *c [[buffer(1)]],
-                      constant MixParams &p [[buffer(4)]],
-                      constant Spread &sp [[buffer(5)]],
-                      uint3 group [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]],
-                      ushort lane [[thread_index_in_simdgroup]],
-                      ushort groups [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[8 * (MIX_PART / LANES)];
-    threadgroup float norms[MIX_PART / LANES];
-    POSITION(group.z)
+// Query `q`, by the whole threadgroup; `m` is the position's already.
+static inline void mix_query(device float *m,
+                             device const float *c,
+                             constant MixParams &p,
+                             threadgroup float *part,
+                             threadgroup float *norms,
+                             uint q,
+                             uint tid,
+                             ushort lane,
+                             ushort groups) {
     const uint threads = uint(groups) * LANES;
     const uint quarters = threads / MIX_PART;
     const uint quarter = tid / MIX_PART;
     const uint t = tid % MIX_PART;
     const uint sg = t / LANES;
-    const uint q = group.x;
     device const float *query = c + p.query + q * p.e;
     // The last state's norm, added up as `norm_wide` adds it.
     const uint last = p.states - 1;
@@ -248,6 +387,20 @@ kernel void depth_mix(device float *m [[buffer(0)]],
     }
 }
 
+kernel void depth_mix(device float *m [[buffer(0)]],
+                      device const float *c [[buffer(1)]],
+                      constant MixParams &p [[buffer(4)]],
+                      constant Spread &sp [[buffer(5)]],
+                      uint3 group [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      ushort lane [[thread_index_in_simdgroup]],
+                      ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[8 * (MIX_PART / LANES)];
+    threadgroup float norms[MIX_PART / LANES];
+    POSITION(group.z)
+    mix_query(m, c, p, part, norms, group.x, tid, lane, groups);
+}
+
 // ---------------------------------------------------------------------
 // The loop's gate. Four threads per value (see below).
 //
@@ -299,18 +452,18 @@ struct DownParams {
 // adds them up in that same order.
 #define DOWN_THREADS (NORM_GROUPS * LANES)
 
-kernel void control_down(device float *m [[buffer(0)]],
-                         device const float *c [[buffer(1)]],
-                         device const ushort *n [[buffer(2)]],
-                         constant DownParams &p [[buffer(4)]],
-                         constant Spread &sp [[buffer(5)]],
-                         uint3 group [[threadgroup_position_in_grid]],
-                         uint tid [[thread_index_in_threadgroup]],
-                         ushort lane [[thread_index_in_simdgroup]],
-                         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float part[2 * NORM_GROUPS];
-    threadgroup float terms[DOWN_TERMS * LANES];
-    const uint row = group.x;
+// Row `row` of `p`, by the whole threadgroup.
+static inline void down_row(device float *m,
+                            device const float *c,
+                            device const ushort *n,
+                            constant DownParams &p,
+                            constant Spread &sp,
+                            threadgroup float *part,
+                            threadgroup float *terms,
+                            uint row,
+                            uint tid,
+                            ushort lane,
+                            ushort sg) {
     device const float *w = c + p.weight + ulong(row) * 2 * p.e;
     device const ushort *w16 = n + p.weight + ulong(row) * 2 * p.e;
     const uint wide = 2 * p.e;
@@ -382,26 +535,60 @@ kernel void control_down(device float *m [[buffer(0)]],
     }
 }
 
+kernel void control_down(device float *m [[buffer(0)]],
+                         device const float *c [[buffer(1)]],
+                         device const ushort *n [[buffer(2)]],
+                         constant DownParams &p [[buffer(4)]],
+                         constant Spread &sp [[buffer(5)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[2 * NORM_GROUPS];
+    threadgroup float terms[DOWN_TERMS * LANES];
+    down_row(m, c, n, p, sp, part, terms, group.x, tid, lane, sg);
+}
+
+// The three gates on a layer's attention inputs, three runs of
+// `control_down`, as one: the first's `rank` rows, then the second's, then
+// the third's, a threadgroup each as there.
+
+struct DownsParams {
+    DownParams part[3];
+};
+
+kernel void control_downs(device float *m [[buffer(0)]],
+                          device const float *c [[buffer(1)]],
+                          device const ushort *n [[buffer(2)]],
+                          constant DownsParams &p [[buffer(4)]],
+                          constant Spread &sp [[buffer(5)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]],
+                          ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[2 * NORM_GROUPS];
+    threadgroup float terms[DOWN_TERMS * LANES];
+    const uint rank = p.part[0].rank;
+    const uint which = group.x / rank;
+    if (which >= 3) {
+        return;
+    }
+    down_row(m, c, n, p.part[which], sp, part, terms, group.x % rank, tid, lane, sg);
+}
+
 // Four threads take each value (gpu.rs dispatches four times the
 // threads asked for: CONTROL_SPLIT), each a quarter of the value's rows of
 // gain and forget, so that a SIMD group reads eight whole rows one after
 // another, and the four quarters are added up across the four lanes.
 #define CONTROL_SPLIT 4
 
-kernel void control(device float *m [[buffer(0)]],
-                    device const float *c [[buffer(1)]],
-                    device const ushort *n [[buffer(2)]],
-                    constant ControlParams &p [[buffer(4)]],
-                    constant Spread &sp [[buffer(5)]],
-                    uint3 at [[thread_position_in_grid]],
-                    ushort lane [[thread_index_in_simdgroup]]) {
-    const uint i = at.x / CONTROL_SPLIT;
-    const uint quarter = at.x % CONTROL_SPLIT;
-    // A whole group of four leaves together, before the lanes are added.
-    if (i >= p.e) {
-        return;
-    }
-    POSITION(at.z)
+// Value `i`, by its four threads; `m` is the position's already.
+static inline void control_value(device float *m,
+                                 device const float *c,
+                                 device const ushort *n,
+                                 constant ControlParams &p,
+                                 uint i,
+                                 uint quarter) {
     const uint chunk = p.rank / CONTROL_SPLIT;
     const uint from = quarter * chunk;
     // The last quarter also takes what does not divide evenly.
@@ -446,6 +633,46 @@ kernel void control(device float *m [[buffer(0)]],
     }
 }
 
+kernel void control(device float *m [[buffer(0)]],
+                    device const float *c [[buffer(1)]],
+                    device const ushort *n [[buffer(2)]],
+                    constant ControlParams &p [[buffer(4)]],
+                    constant Spread &sp [[buffer(5)]],
+                    uint3 at [[thread_position_in_grid]]) {
+    const uint i = at.x / CONTROL_SPLIT;
+    // A whole group of four leaves together, before the lanes are added.
+    if (i >= p.e) {
+        return;
+    }
+    POSITION(at.z)
+    control_value(m, c, n, p, i, at.x % CONTROL_SPLIT);
+}
+
+// The gates on a layer's three attention inputs, three runs of `control`,
+// as one: the first's values, then the second's, then the third's, four
+// threads each as there. `e` is a multiple of 8, so no group of four
+// straddles two of them.
+
+struct ControlsParams {
+    ControlParams part[3];
+};
+
+kernel void controls(device float *m [[buffer(0)]],
+                     device const float *c [[buffer(1)]],
+                     device const ushort *n [[buffer(2)]],
+                     constant ControlsParams &p [[buffer(4)]],
+                     constant Spread &sp [[buffer(5)]],
+                     uint3 at [[thread_position_in_grid]]) {
+    const uint e = p.part[0].e;
+    const uint value = at.x / CONTROL_SPLIT;
+    const uint which = value / e;
+    if (which >= 3) {
+        return;
+    }
+    POSITION(at.z)
+    control_value(m, c, n, p.part[which], value % e, at.x % CONTROL_SPLIT);
+}
+
 // ---------------------------------------------------------------------
 // The causal convolution over the last four inputs of each channel, with
 // its residual. One thread per channel and position.
@@ -474,18 +701,14 @@ struct ConvParams {
     uint batch;     // positions, for `conv_keep`
 };
 
-kernel void conv(device float *m [[buffer(0)]],
-                 device const float *c [[buffer(1)]],
-                 device float *history [[buffer(2)]],
-                 constant ConvParams &p [[buffer(4)]],
-                 constant Spread &sp [[buffer(5)]],
-                 uint3 at [[thread_position_in_grid]]) {
-    const uint ch = at.x;
-    if (ch >= p.channels) {
-        return;
-    }
-    const uint b = at.z;
-    POSITION(b)
+// One channel of position `b`, whose memory `m` is already.
+static inline void conv_channel(device float *m,
+                                device const float *c,
+                                device float *history,
+                                constant ConvParams &p,
+                                constant Spread &sp,
+                                uint ch,
+                                uint b) {
     device float *cell = history + (p.history + ch) * 3;
     device const float *mine = m + p.src + ch;
     const float cur = mine[0];
@@ -508,6 +731,96 @@ kernel void conv(device float *m [[buffer(0)]],
         cell[0] = x1;
         cell[1] = x2;
         cell[2] = cur;
+    }
+}
+
+kernel void conv(device float *m [[buffer(0)]],
+                 device const float *c [[buffer(1)]],
+                 device float *history [[buffer(2)]],
+                 constant ConvParams &p [[buffer(4)]],
+                 constant Spread &sp [[buffer(5)]],
+                 uint3 at [[thread_position_in_grid]]) {
+    const uint ch = at.x;
+    if (ch >= p.channels) {
+        return;
+    }
+    POSITION(at.z)
+    conv_channel(m, c, history, p, sp, ch, at.z);
+}
+
+// Two convolutions side by side, a layer's of k and of v, in one run: the
+// first's channels, then the second's, each thread doing what `conv` does
+// for its channel.
+struct ConvPair {
+    ConvParams part[2];
+};
+
+kernel void conv_pair(device float *m [[buffer(0)]],
+                      device const float *c [[buffer(1)]],
+                      device float *history [[buffer(2)]],
+                      constant ConvPair &p [[buffer(4)]],
+                      constant Spread &sp [[buffer(5)]],
+                      uint3 at [[thread_position_in_grid]]) {
+    uint ch = at.x;
+    uint which = 0;
+    if (ch >= p.part[0].channels) {
+        ch -= p.part[0].channels;
+        which = 1;
+    }
+    if (ch >= p.part[which].channels) {
+        return;
+    }
+    POSITION(at.z)
+    conv_channel(m, c, history, p.part[which], sp, ch, at.z);
+}
+
+// ---------------------------------------------------------------------
+// `depth_mix` with the small steps next to it in the same run, for one
+// position alone, whose steps then take a run each for very little work.
+// Before the mix, where there is one query and so one threadgroup: the
+// convolution whose output is the mix's last state, as `conv` does it
+// (`conv.channels` 0 for none), and the norm of a block that starts there,
+// one of the mix's states, as `norm_wide` does it (`block.src` NONE for
+// none). After it: each query's output normalized as `norm_wide` does
+// (`post[q].src` NONE for none). What one step writes the next reads only
+// after a barrier on the whole threadgroup.
+
+struct MixPlusParams {
+    MixParams mix;
+    ConvParams conv;
+    NormParams block;
+    NormParams post[3];
+};
+
+kernel void depth_mix_plus(device float *m [[buffer(0)]],
+                           device const float *c [[buffer(1)]],
+                           device float *history [[buffer(2)]],
+                           constant MixPlusParams &p [[buffer(4)]],
+                           constant Spread &sp [[buffer(5)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[8 * (MIX_PART / LANES)];
+    threadgroup float norms[MIX_PART / LANES];
+    const uint threads = uint(groups) * LANES;
+    const uint q = group.x;
+    if (q >= 3) {
+        return;
+    }
+    if (p.conv.channels != 0) {
+        for (uint ch = tid; ch < p.conv.channels; ch += threads) {
+            conv_channel(m, c, history, p.conv, sp, ch, 0);
+        }
+    }
+    if (p.block.src != NONE) {
+        norm_as_wide(m, c, p.block, norms, tid, lane, threads);
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    mix_query(m, c, p.mix, part, norms, q, tid, lane, groups);
+    if (p.post[q].src != NONE) {
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        norm_as_wide(m, c, p.post[q], norms, tid, lane, threads);
     }
 }
 
@@ -611,22 +924,22 @@ static inline uint oldest_of(uint pos, uint window) {
     return window != NONE && pos + 1 > window ? pos + 1 - window : 0;
 }
 
-// One thread per (cached position from `base`, head) and position.
-kernel void attend_scores(device const float *m [[buffer(0)]],
-                          device const float *c [[buffer(1)]],
-                          device const half *keys [[buffer(2)]],
-                          device float *scratch [[buffer(3)]],
-                          constant AttendParams &p [[buffer(4)]],
-                          constant Spread &sp [[buffer(5)]],
-                          uint3 at [[thread_position_in_grid]]) {
-    const uint pos = p.pos + at.z;
-    const uint p0 = p.base + at.x;
-    const uint h = at.y;
+// The score of cached position `base + x` for head `h` of position `z`
+// of the batch, whose memory `m` is already.
+static inline void score_cell(device const float *m,
+                              device const float *c,
+                              device const half *keys,
+                              device float *scratch,
+                              constant AttendParams &p,
+                              uint x,
+                              uint h,
+                              uint z) {
+    const uint pos = p.pos + z;
+    const uint p0 = p.base + x;
     if (p0 < oldest_of(pos, p.window) || p0 > pos || h >= p.heads) {
         return;
     }
-    m += ulong(at.z) * sp.step;
-    device float *cell = scratch + (ulong(at.z) * p.heads + h) * p.span + at.x;
+    device float *cell = scratch + (ulong(z) * p.heads + h) * p.span + x;
     float score = *cell;
     if (p.dot != 0) {
         device const float *q = m + p.q + h * p.d;
@@ -649,21 +962,34 @@ kernel void attend_scores(device const float *m [[buffer(0)]],
     *cell = score - m[p.sinks + h];
 }
 
-// One wide threadgroup per head and position: its scores become softmax
-// weights.
-kernel void attend_weights(device float *scratch [[buffer(2)]],
-                           constant AttendParams &p [[buffer(4)]],
-                           uint3 group [[threadgroup_position_in_grid]],
-                           uint tid [[thread_index_in_threadgroup]],
-                           ushort lane [[thread_index_in_simdgroup]],
-                           ushort sg [[simdgroup_index_in_threadgroup]],
-                           ushort groups [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[WIDE_GROUPS];
+// One thread per (cached position from `base`, head) and position.
+kernel void attend_scores(device const float *m [[buffer(0)]],
+                          device const float *c [[buffer(1)]],
+                          device const half *keys [[buffer(2)]],
+                          device float *scratch [[buffer(3)]],
+                          constant AttendParams &p [[buffer(4)]],
+                          constant Spread &sp [[buffer(5)]],
+                          uint3 at [[thread_position_in_grid]]) {
+    m += ulong(at.z) * sp.step;
+    score_cell(m, c, keys, scratch, p, at.x, at.y, at.z);
+}
+
+// Head `h` of position `z`'s scores become softmax weights, by the whole
+// threadgroup.
+static inline void weights_row(device float *scratch,
+                               constant AttendParams &p,
+                               threadgroup float *part,
+                               uint h,
+                               uint z,
+                               uint tid,
+                               ushort lane,
+                               ushort sg,
+                               ushort groups) {
     const uint threads = uint(groups) * LANES;
-    const uint pos = p.pos + group.z;
+    const uint pos = p.pos + z;
     const uint oldest = oldest_of(pos, p.window);
     const uint count = pos - oldest + 1;
-    device float *all = scratch + (ulong(group.z) * p.heads + group.x) * p.span;
+    device float *all = scratch + (ulong(z) * p.heads + h) * p.span;
     device float *row = all + (oldest - p.base);
     float top = -INFINITY;
     for (uint i = tid; i < count; i += threads) {
@@ -703,6 +1029,43 @@ kernel void attend_weights(device float *scratch [[buffer(2)]],
             all[i] = 0.0f;
         }
     }
+}
+
+// One wide threadgroup per head and position: its scores become softmax
+// weights.
+kernel void attend_weights(device float *scratch [[buffer(2)]],
+                           constant AttendParams &p [[buffer(4)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[WIDE_GROUPS];
+    weights_row(scratch, p, part, group.x, group.z, tid, lane, sg, groups);
+}
+
+// Both, in one run: one wide threadgroup per head and position finds the
+// scores of its row, a thread a cell as `attend_scores` finds each, and
+// once they are all written makes them weights as `attend_weights` does.
+kernel void attend_softmax(device const float *m [[buffer(0)]],
+                           device const float *c [[buffer(1)]],
+                           device const half *keys [[buffer(2)]],
+                           device float *scratch [[buffer(3)]],
+                           constant AttendParams &p [[buffer(4)]],
+                           constant Spread &sp [[buffer(5)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           ushort lane [[thread_index_in_simdgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]],
+                           ushort groups [[simdgroups_per_threadgroup]]) {
+    threadgroup float part[WIDE_GROUPS];
+    const uint threads = uint(groups) * LANES;
+    m += ulong(group.z) * sp.step;
+    for (uint x = tid; x < p.span; x += threads) {
+        score_cell(m, c, keys, scratch, p, x, group.x, group.z);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+    weights_row(scratch, p, part, group.x, group.z, tid, lane, sg, groups);
 }
 
 // One SIMD group per (value index, head) and position: lane l adds up
@@ -989,4 +1352,32 @@ kernel void weighted_sum_at(device float *m [[buffer(0)]],
         sum += m[p.src + e * p.width + at] * m[p.weights + e];
     }
     m[p.dst + at] = sum;
+}
+
+// That sum, then the convolution that follows it, for one position alone:
+// a thread per value does what `weighted_sum_at` and then `conv` do for
+// it, and the convolution reads the sum this thread wrote. `p.conv.src` is
+// `p.sum.dst`, and `p.sum.width` is `p.conv.channels`.
+
+struct SumConvParams {
+    SumParams sum;
+    ConvParams conv;
+};
+
+kernel void weighted_sum_conv(device float *m [[buffer(0)]],
+                              device const float *c [[buffer(1)]],
+                              device float *history [[buffer(2)]],
+                              constant SumConvParams &p [[buffer(4)]],
+                              constant Spread &sp [[buffer(5)]],
+                              uint3 grid [[thread_position_in_grid]]) {
+    const uint at = grid.x;
+    if (at >= p.sum.width) {
+        return;
+    }
+    float sum = 0.0f;
+    for (uint e = 0; e < p.sum.experts; e++) {
+        sum += m[p.sum.src + e * p.sum.width + at] * m[p.sum.weights + e];
+    }
+    m[p.sum.dst + at] = sum;
+    conv_channel(m, c, history, p.conv, sp, at, 0);
 }

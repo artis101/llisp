@@ -51,6 +51,14 @@ const TILED_FROM: usize = 8;
 /// From this many (position, slot) pairs on, so does an expert's work.
 const TILE_FROM: usize = 4;
 
+/// Whether neighbouring small steps of a layer run as one kernel where
+/// `graph.metal` has one that does what they did, in the same order: the
+/// same numbers in fewer runs, each of which costs the device a few
+/// microseconds however little it does. Only Metal has those kernels so
+/// far; CUDA's twins are to come, and until then it runs the steps one by
+/// one.
+const MERGED: bool = cfg!(target_os = "macos");
+
 /// Where one layer's small tensors are in the constants.
 struct LayerConsts {
     q_clip: u32,
@@ -381,6 +389,30 @@ fn words(float: f32) -> u32 {
     float.to_bits()
 }
 
+/// `NormParams` in `graph.metal`.
+#[allow(clippy::too_many_arguments)]
+fn norm_params(
+    src: u32,
+    dst: u32,
+    rows: usize,
+    n: usize,
+    clip: bool,
+    eps: f32,
+    pre: u32,
+    post: u32,
+) -> [u32; 8] {
+    [
+        src,
+        dst,
+        rows as u32,
+        n as u32,
+        u32::from(clip),
+        words(eps),
+        pre,
+        post,
+    ]
+}
+
 impl<'a> Encoder<'a> {
     /// Memory for something only this layer visit reads.
     fn alloc(&mut self, len: usize) -> u32 {
@@ -461,16 +493,7 @@ impl<'a> Encoder<'a> {
         pre: u32,
         post: u32,
     ) {
-        let params = [
-            src,
-            dst,
-            rows as u32,
-            n as u32,
-            u32::from(clip),
-            words(eps),
-            pre,
-            post,
-        ];
+        let params = norm_params(src, dst, rows, n, clip, eps, pre, post);
         if rows == 1 && n >= 512 && pre == NONE {
             let wide = Grid::Wide {
                 groups: 1,
@@ -503,6 +526,61 @@ impl<'a> Encoder<'a> {
     /// another. `blocks` are normalized already; `cur` is not, and the
     /// kernel normalizes it.
     fn mix(&mut self, blocks: &[u32], cur: u32, query: u32, queries: usize, keep: bool) -> u32 {
+        let (dst, params) = self.mix_params(blocks, cur, query, queries, keep);
+        let wide = Grid::Wide {
+            groups: queries,
+            threads: 256,
+        };
+        self.run("depth_mix", [None, None], &params, wide);
+        dst
+    }
+
+    /// Whether `mix_plus` can stand in for the runs around a mix: for one
+    /// position alone, with rows as long as `norm_wide` takes.
+    fn plus(&self) -> bool {
+        MERGED && self.count == 1 && self.model.hp.n_embd >= 512
+    }
+
+    /// The mix of `mix`, the `MixParams` given, in one run with what feeds
+    /// it and what it feeds: the convolution `conv` whose output is its
+    /// last state, the norm `block` of one of its states, and the norms
+    /// `post` of its outputs, one for each query or none; see
+    /// `depth_mix_plus`. Only where [`Encoder::plus`] says.
+    fn mix_plus(
+        &mut self,
+        mix: [u32; 14],
+        conv: Option<[u32; 10]>,
+        block: Option<[u32; 8]>,
+        post: &[[u32; 8]],
+    ) {
+        assert!(self.plus() && post.len() <= 3);
+        let queries = mix[2] as usize;
+        assert!(queries <= 3 && (queries == 1 || conv.is_none() && block.is_none()));
+        let none = norm_params(NONE, NONE, 0, 0, false, 0.0, NONE, NONE);
+        let mut params = mix.to_vec();
+        // No channels: no convolution.
+        params.extend(conv.unwrap_or([0; 10]));
+        params.extend(block.unwrap_or(none));
+        for q in 0..3 {
+            params.extend(post.get(q).copied().unwrap_or(none));
+        }
+        let wide = Grid::Wide {
+            groups: queries,
+            threads: 256,
+        };
+        let hist = self.hist;
+        self.run("depth_mix_plus", [Some(hist), None], &params, wide);
+    }
+
+    /// Where `mix` puts its outputs, and its `MixParams`.
+    fn mix_params(
+        &mut self,
+        blocks: &[u32],
+        cur: u32,
+        query: u32,
+        queries: usize,
+        keep: bool,
+    ) -> (u32, [u32; 14]) {
         let e = self.model.hp.n_embd;
         let dst = if keep {
             self.keep(queries * e)
@@ -534,12 +612,7 @@ impl<'a> Encoder<'a> {
             *place = *block;
         }
         params[5 + blocks.len()] = cur;
-        let wide = Grid::Wide {
-            groups: queries,
-            threads: 256,
-        };
-        self.run("depth_mix", [None, None], &params, wide);
-        dst
+        (dst, params)
     }
 
     /// `W x` with `W` among the constants, as plain floats.
@@ -623,56 +696,108 @@ impl<'a> Encoder<'a> {
 
     /// The loop's gate on `cur`, given the previous pass's message.
     fn control(&mut self, cur: u32, message: u32, looped: &LoopConsts, which: usize) -> u32 {
+        self.controls(&[(cur, message, which)], looped)[0]
+    }
+
+    /// The loop's gates on several inputs at once, each `(cur, message,
+    /// which gate)`: three of them in one run of each kernel where there
+    /// are kernels for three.
+    fn controls(&mut self, gates: &[(u32, u32, usize)], looped: &LoopConsts) -> Vec<u32> {
         let model = self.model;
         let hp = &model.hp;
         let (e, rank) = (hp.n_embd, hp.gate_rank);
+        let graph = self.graph;
+        let narrow = u32::from(graph.narrow);
+        let halves = [Some(&graph.n), None];
+        let three = MERGED && gates.len() == 3;
         // One position alone has the kernel find both norms itself; the
         // numbers are those of the three runs a batch takes, which read
         // each row of DOWN once for all its positions. (`norm_into` adds
         // up a row this wide as that kernel does.)
-        let graph = self.graph;
-        let narrow = u32::from(graph.narrow);
-        let g = if self.count > 1 || e < 512 || !e.is_multiple_of(8) {
-            let pair = self.alloc(2 * e);
-            self.norm_into(cur, pair, 1, e, false, MIX_EPS, NONE, NONE);
-            self.norm_into(message, pair + e as u32, 1, e, false, MIX_EPS, NONE, NONE);
-            self.gate(looped.down[which], rank, 2 * e, pair)
-        } else {
-            let g = self.alloc(rank);
-            let params = [
+        let alone = self.count == 1 && e >= 512 && e.is_multiple_of(8);
+        let mut downs: Vec<u32> = Vec::new();
+        let mut parts: Vec<[u32; 9]> = Vec::new();
+        for &(cur, message, which) in gates {
+            let g = if alone {
+                let g = self.alloc(rank);
+                downs.extend([
+                    e as u32,
+                    rank as u32,
+                    cur,
+                    message,
+                    looped.down[which],
+                    g,
+                    words(MIX_EPS),
+                    self.count as u32,
+                    narrow,
+                ]);
+                g
+            } else {
+                let pair = self.alloc(2 * e);
+                self.norm_into(cur, pair, 1, e, false, MIX_EPS, NONE, NONE);
+                self.norm_into(message, pair + e as u32, 1, e, false, MIX_EPS, NONE, NONE);
+                self.gate(looped.down[which], rank, 2 * e, pair)
+            };
+            let dst = self.alloc(e);
+            parts.push([
                 e as u32,
                 rank as u32,
                 cur,
                 message,
-                looped.down[which],
                 g,
-                words(MIX_EPS),
-                self.count as u32,
+                looped.gain[which],
+                looped.forget[which],
+                dst,
                 narrow,
-            ];
-            let halves = [Some(&graph.n), None];
-            self.once("control_down", halves, &params, Grid::Groups(rank));
-            g
-        };
-        let dst = self.alloc(e);
-        let params = [
-            e as u32,
-            rank as u32,
-            cur,
-            message,
-            g,
-            looped.gain[which],
-            looped.forget[which],
-            dst,
-            narrow,
-        ];
-        self.run("control", [Some(&graph.n), None], &params, Grid::Threads(e));
-        dst
+            ]);
+        }
+        if three && alone {
+            self.once("control_downs", halves, &downs, Grid::Groups(3 * rank));
+        } else {
+            for params in downs.chunks_exact(9) {
+                self.once("control_down", halves, params, Grid::Groups(rank));
+            }
+        }
+        if three {
+            let params = parts.concat();
+            self.run("controls", halves, &params, Grid::Threads(3 * e));
+        } else {
+            for params in &parts {
+                self.run("control", halves, params, Grid::Threads(e));
+            }
+        }
+        parts.iter().map(|part| part[7]).collect()
     }
 
-    /// The short convolution of `src`, moving the slot's history on.
+    /// Runs the convolutions `parts` stand for, two side by side in one
+    /// run where they can, and moves their histories on.
+    fn convolve(&mut self, parts: &[[u32; 10]]) {
+        let hist = self.hist;
+        let channels = |part: &[u32; 10]| part[0] as usize;
+        if let ([a, b], true) = (parts, MERGED) {
+            let params: Vec<u32> = a.iter().chain(b).copied().collect();
+            let all = Grid::Threads(channels(a) + channels(b));
+            self.run("conv_pair", [Some(hist), None], &params, all);
+        } else {
+            for part in parts {
+                let all = Grid::Threads(channels(part));
+                self.run("conv", [Some(hist), None], part, all);
+            }
+        }
+        // One position alone moves its history on in `conv` itself.
+        if self.count > 1 {
+            for part in parts {
+                let all = Grid::Threads(channels(part));
+                self.once("conv_keep", [Some(hist), None], part, all);
+            }
+        }
+    }
+
+    /// Where the short convolution of `src` goes, and its `ConvParams`:
+    /// see [`Encoder::convolve`], which runs it and moves the slot's
+    /// history on.
     #[allow(clippy::too_many_arguments)]
-    fn conv(
+    fn conv_params(
         &mut self,
         src: u32,
         channels: usize,
@@ -682,7 +807,7 @@ impl<'a> Encoder<'a> {
         offset: usize,
         add: u32,
         keep: bool,
-    ) -> u32 {
+    ) -> (u32, [u32; 10]) {
         let model = self.model;
         let hp = &model.hp;
         let dst = if keep {
@@ -704,22 +829,19 @@ impl<'a> Encoder<'a> {
             words(1.0 / (n as f32).sqrt()),
             self.count as u32,
         ];
-        let hist = self.hist;
-        self.run("conv", [Some(hist), None], &params, Grid::Threads(channels));
-        // One position alone moves its history on in `conv` itself.
-        if self.count > 1 {
-            self.once(
-                "conv_keep",
-                [Some(hist), None],
-                &params,
-                Grid::Threads(channels),
-            );
-        }
-        dst
+        (dst, params)
     }
 
-    /// The mixture of experts for the normalized input `x`.
-    fn experts(&mut self, layer: &Layer, consts: &LayerConsts, x: u32, slot: usize) -> u32 {
+    /// The mixture of experts for the normalized input `x`, but for its
+    /// last step: where its output goes, and the `SumParams` of the
+    /// weighted sum that makes it.
+    fn experts(
+        &mut self,
+        layer: &Layer,
+        consts: &LayerConsts,
+        x: u32,
+        slot: usize,
+    ) -> (u32, [u32; 5]) {
         let model = self.model;
         let hp = &model.hp;
         let (e, n_ff, used) = (hp.n_embd, hp.n_ff_exp, self.used);
@@ -791,10 +913,7 @@ impl<'a> Encoder<'a> {
         let down = self.alloc(used * e);
         self.chosen(&layer.down, consts.down_scale, table, (hidden, n_ff), down);
         let out = self.alloc(e);
-        let params = [used as u32, e as u32, down, weights, out];
-        self.run("weighted_sum_at", [None, None], &params, Grid::Threads(e));
-        self.probe("ffn_moe_out", slot as i32, out, e);
-        out
+        (out, [used as u32, e as u32, down, weights, out])
     }
 
     /// One expert tensor applied for each expert each position chose.
@@ -842,6 +961,90 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    /// A layer's three attention inputs, normalized: q's, k's and v's.
+    fn inputs(
+        &mut self,
+        layer: &Layer,
+        consts: &LayerConsts,
+        cur: u32,
+        blocks: &[u32],
+        messages: Option<u32>,
+    ) -> [u32; 3] {
+        let model = self.model;
+        let hp = &model.hp;
+        let e = hp.n_embd;
+        let e32 = e as u32;
+        if let (Some(query), None, true) = (consts.attn_res_query, messages, self.plus()) {
+            // Outside the loop the mix's outputs are the inputs, and are
+            // normalized in its run: three on a full layer, one for all
+            // three on a windowed one.
+            let queries = if layer.full { 3 } else { 1 };
+            let (mixed, mix) = self.mix_params(blocks, cur, query, queries, false);
+            let post: Vec<[u32; 8]> = (0..queries)
+                .map(|j| {
+                    let (src, gain) = (mixed + j as u32 * e32, consts.input_norm[j]);
+                    norm_params(src, self.alloc(e), 1, e, false, hp.rms_eps, NONE, gain)
+                })
+                .collect();
+            self.mix_plus(mix, None, None, &post);
+            return std::array::from_fn(|j| post[j.min(queries - 1)][1]);
+        }
+        // Attention inputs, mixed over depth, then the loop's messages.
+        let mut inputs = match consts.attn_res_query {
+            Some(query) if layer.full => {
+                let mixed = self.mix(blocks, cur, query, 3, false);
+                [mixed, mixed + e32, mixed + 2 * e32]
+            }
+            Some(query) => {
+                let mixed = self.mix(blocks, cur, query, 1, false);
+                [mixed; 3]
+            }
+            None => [cur; 3],
+        };
+        if let (Some(messages), Some(looped)) = (messages, &consts.looped) {
+            let gates: Vec<_> = (0..3)
+                .map(|j| (inputs[j], messages + j as u32 * e32, j))
+                .collect();
+            let gated = self.controls(&gates, looped);
+            inputs.copy_from_slice(&gated);
+        }
+        // A windowed layer outside the loop has one input for all three.
+        let distinct = layer.full || messages.is_some();
+        let mut normed = [0u32; 3];
+        if distinct && MERGED && e >= 512 {
+            // Three runs of `norm_wide` in one.
+            let params: Vec<u32> = (0..3)
+                .flat_map(|j| {
+                    normed[j] = self.alloc(e);
+                    let post = consts.input_norm[j];
+                    norm_params(inputs[j], normed[j], 1, e, false, hp.rms_eps, NONE, post)
+                })
+                .collect();
+            let wide = Grid::Wide {
+                groups: 3,
+                threads: 256,
+            };
+            self.run("norm_wides", [None, None], &params, wide);
+        } else {
+            for j in 0..3 {
+                normed[j] = if j > 0 && !distinct {
+                    normed[0]
+                } else {
+                    self.norm(
+                        inputs[j],
+                        1,
+                        e,
+                        false,
+                        hp.rms_eps,
+                        NONE,
+                        consts.input_norm[j],
+                    )
+                };
+            }
+        }
+        normed
+    }
+
     /// One layer visit: `forward.rs`'s `layer`, step for step. What the
     /// visit before it alone read is written over: see `visit`.
     fn layer(
@@ -861,42 +1064,7 @@ impl<'a> Encoder<'a> {
         let label = slot as i32;
         let e32 = e as u32;
 
-        // Attention inputs, mixed over depth, then the loop's messages.
-        let mut inputs = match consts.attn_res_query {
-            Some(query) if layer.full => {
-                let mixed = self.mix(blocks, cur, query, 3, false);
-                [mixed, mixed + e32, mixed + 2 * e32]
-            }
-            Some(query) => {
-                let mixed = self.mix(blocks, cur, query, 1, false);
-                [mixed; 3]
-            }
-            None => [cur; 3],
-        };
-        if let (Some(messages), Some(looped)) = (messages, &consts.looped) {
-            for (j, input) in inputs.iter_mut().enumerate() {
-                *input = self.control(*input, messages + j as u32 * e32, looped, j);
-            }
-        }
-        // A windowed layer outside the loop has one input for all three.
-        let distinct = layer.full || messages.is_some();
-        let mut normed = [0u32; 3];
-        for j in 0..3 {
-            normed[j] = if j > 0 && !distinct {
-                normed[0]
-            } else {
-                self.norm(
-                    inputs[j],
-                    1,
-                    e,
-                    false,
-                    hp.rms_eps,
-                    NONE,
-                    consts.input_norm[j],
-                )
-            };
-        }
-        let [q_in, k_in, v_in] = normed;
+        let [q_in, k_in, v_in] = self.inputs(layer, consts, cur, blocks, messages);
 
         let taps = consts.conv_proj.map(|[k, v]| {
             let rows = hp.n_conv * hp.n_head_kv;
@@ -907,44 +1075,55 @@ impl<'a> Encoder<'a> {
         let v_pre = self.large(&layer.wv, v_in);
         let r = self.large(&layer.rel, q_in);
         let gate = self.large(&layer.gate, q_in);
+        // Among the other products, which it runs beside.
+        let sinks = self.small(consts.sink, hp.n_head, e, q_in);
         let (k_taps, v_taps) = (taps.map(|t| t.0), taps.map(|t| t.1));
-        let k = self.conv(k_pre, kv, consts.k_conv, k_taps, slot, 0, NONE, false);
-        let v = self.conv(v_pre, kv, consts.v_conv, v_taps, slot, kv, NONE, false);
+        let (k, k_params) =
+            self.conv_params(k_pre, kv, consts.k_conv, k_taps, slot, 0, NONE, false);
+        let (v, v_params) =
+            self.conv_params(v_pre, kv, consts.v_conv, v_taps, slot, kv, NONE, false);
+        self.convolve(&[k_params, v_params]);
 
-        let q = self.norm(q, hp.n_head, d, true, hp.qk_clip, consts.q_clip, NONE);
-        let k = self.norm(k, hp.n_head_kv, d, true, hp.qk_clip, NONE, NONE);
-        let v = self.norm(v, hp.n_head_kv, d, false, hp.rms_eps, NONE, NONE);
-        let r = self.norm(
-            r,
-            hp.n_head,
-            hp.n_rel,
-            true,
-            hp.rel_clip,
-            consts.rel_clip,
-            NONE,
-        );
+        let (all_keys, all_values) = (self.k, self.v);
+        let (keys, values) = (&all_keys[slot], &all_values[slot]);
+        let heads = [
+            (q, hp.n_head, d, true, hp.qk_clip, consts.q_clip),
+            (k, hp.n_head_kv, d, true, hp.qk_clip, NONE),
+            (v, hp.n_head_kv, d, false, hp.rms_eps, NONE),
+            (r, hp.n_head, hp.n_rel, true, hp.rel_clip, consts.rel_clip),
+        ];
+        let normed = heads.map(|(src, rows, n, clip, eps, pre)| {
+            norm_params(src, self.alloc(rows * n), rows, n, clip, eps, pre, NONE)
+        });
+        let [q, k, v, r] = normed.map(|part| part[1]);
+        if MERGED {
+            // The batch joins the cache in the same run.
+            let mut params: Vec<u32> = normed.concat();
+            params.extend([kv as u32, self.pos as u32, self.capacity as u32]);
+            let rows = normed.iter().map(|part| part[2] as usize).sum();
+            let extra = [Some(keys), Some(values)];
+            self.run("head_norms", extra, &params, Grid::Groups(rows));
+        } else {
+            for p in normed {
+                let (rows, n) = (p[2] as usize, p[3] as usize);
+                let (clip, eps) = (p[4] != 0, f32::from_bits(p[5]));
+                self.norm_into(p[0], p[1], rows, n, clip, eps, p[6], p[7]);
+            }
+            // The batch joins the cache before any of it attends.
+            let params = [kv as u32, k, v, self.pos as u32, self.capacity as u32];
+            let all = Grid::Threads(kv);
+            self.run("store_kv", [Some(keys), Some(values)], &params, all);
+        }
         // Full layers scale q and r by the logarithm of the position past
         // a floor the context never reaches, so the factor is exactly 1.
         assert!(
             ((self.pos + self.count) as f32) <= hp.log_scale_floor,
             "position past the log-scale floor"
         );
-        let sinks = self.small(consts.sink, hp.n_head, e, q_in);
         self.probe("Qcur", label, q, hp.q_width());
         self.probe("Kcur", label, k, kv);
         self.probe("Vcur", label, v, kv);
         self.probe("Rcur", label, r, hp.n_rel * hp.n_head);
-
-        // The batch joins the cache before any of it attends.
-        let (all_keys, all_values) = (self.k, self.v);
-        let (keys, values) = (&all_keys[slot], &all_values[slot]);
-        let params = [kv as u32, k, v, self.pos as u32, self.capacity as u32];
-        self.run(
-            "store_kv",
-            [Some(keys), Some(values)],
-            &params,
-            Grid::Threads(kv),
-        );
         // The scratch has a float for each cached position from `base`
         // on: where the batch's first position starts to see, moved back
         // to a multiple of sixteen, as far as its last position, and on
@@ -1013,21 +1192,30 @@ impl<'a> Encoder<'a> {
                     .expect("queries with the cached keys");
             }
         }
-        let per_position = Grid::Plane {
-            width: span,
-            height: hp.n_head,
-        };
-        self.run(
-            "attend_scores",
-            [Some(keys), Some(scores)],
-            &params,
-            per_position,
-        );
         let per_head = Grid::Wide {
             groups: hp.n_head,
             threads: 256,
         };
-        self.run("attend_weights", [Some(scores), None], &params, per_head);
+        if MERGED {
+            self.run(
+                "attend_softmax",
+                [Some(keys), Some(scores)],
+                &params,
+                per_head,
+            );
+        } else {
+            let per_position = Grid::Plane {
+                width: span,
+                height: hp.n_head,
+            };
+            self.run(
+                "attend_scores",
+                [Some(keys), Some(scores)],
+                &params,
+                per_position,
+            );
+            self.run("attend_weights", [Some(scores), None], &params, per_head);
+        }
         if tiled {
             // A cached head's values are a matrix with a row a value and
             // a column a position; the weights are its inputs.
@@ -1073,30 +1261,62 @@ impl<'a> Encoder<'a> {
         let starts = ip.is_multiple_of(hp.block);
         let add = if starts { NONE } else { cur };
         let post = consts.attn_post_conv;
-        let ffn_inp = self.conv(projected, e, post, None, slot, 2 * kv, add, false);
-        if starts {
+        let (ffn_inp, conv) = self.conv_params(projected, e, post, None, slot, 2 * kv, add, false);
+        let block = starts.then(|| {
             let block = self.keep(e);
-            self.norm_into(cur, block, 1, e, false, MIX_EPS, NONE, NONE);
             blocks.push(block);
-        }
+            norm_params(cur, block, 1, e, false, MIX_EPS, NONE, NONE)
+        });
+        let looping = match (messages, &consts.looped) {
+            (Some(messages), Some(looped)) => Some((messages + 3 * e32, looped)),
+            _ => None,
+        };
+        let query = consts.ffn_res_query;
+        let x = if self.plus() {
+            // The convolution, the block's norm, the mix and, outside the
+            // loop, its output's norm, in one run.
+            let (mixed, mix) = self.mix_params(blocks, ffn_inp, query, 1, false);
+            if let Some((message, looped)) = looping {
+                self.mix_plus(mix, Some(conv), block, &[]);
+                let x = self.control(mixed, message, looped, 3);
+                self.norm(x, 1, e, false, hp.rms_eps, NONE, consts.ffn_norm)
+            } else {
+                let x = self.alloc(e);
+                let norm = norm_params(mixed, x, 1, e, false, hp.rms_eps, NONE, consts.ffn_norm);
+                self.mix_plus(mix, Some(conv), block, &[norm]);
+                x
+            }
+        } else {
+            self.convolve(&[conv]);
+            if let Some(p) = block {
+                self.norm_into(p[0], p[1], 1, e, false, MIX_EPS, NONE, NONE);
+            }
+            let mut x = self.mix(blocks, ffn_inp, query, 1, false);
+            if let Some((message, looped)) = looping {
+                x = self.control(x, message, looped, 3);
+            }
+            self.norm(x, 1, e, false, hp.rms_eps, NONE, consts.ffn_norm)
+        };
         self.probe("ffn_inp", label, ffn_inp, e);
-
-        let mut x = self.mix(blocks, ffn_inp, consts.ffn_res_query, 1, false);
-        if let (Some(messages), Some(looped)) = (messages, &consts.looped) {
-            x = self.control(x, messages + 3 * e32, looped, 3);
+        let (moe, sum) = self.experts(layer, consts, x, slot);
+        let post = consts.ffn_post_conv;
+        let (out, conv) = self.conv_params(moe, e, post, None, slot, 2 * kv + e, ffn_inp, true);
+        if MERGED && self.count == 1 {
+            // Each value's sum, then its convolution, by one thread. A
+            // batch's convolution reads its batch-mates' sums.
+            let params: Vec<u32> = sum.iter().chain(&conv).copied().collect();
+            let hist = self.hist;
+            self.run(
+                "weighted_sum_conv",
+                [Some(hist), None],
+                &params,
+                Grid::Threads(e),
+            );
+        } else {
+            self.run("weighted_sum_at", [None, None], &sum, Grid::Threads(e));
+            self.convolve(&[conv]);
         }
-        let x = self.norm(x, 1, e, false, hp.rms_eps, NONE, consts.ffn_norm);
-        let moe = self.experts(layer, consts, x, slot);
-        let out = self.conv(
-            moe,
-            e,
-            consts.ffn_post_conv,
-            None,
-            slot,
-            2 * kv + e,
-            ffn_inp,
-            true,
-        );
+        self.probe("ffn_moe_out", label, moe, e);
         self.probe("l_out", label, out, e);
         out
     }
@@ -1197,9 +1417,10 @@ impl Model {
             cur = encoder.layer(il, il, cur, &mut blocks, None);
         }
         encoder.visit();
-        let mixed = encoder.mix(&blocks, cur, graph.output_res_query, 1, true);
+        let query = graph.output_res_query;
+        let (mixed, mix) = encoder.mix_params(&blocks, cur, query, 1, true);
         let hidden = encoder.keep(e);
-        encoder.norm_into(
+        let norm = norm_params(
             mixed,
             hidden,
             1,
@@ -1209,6 +1430,25 @@ impl Model {
             NONE,
             graph.output_norm,
         );
+        if encoder.plus() {
+            encoder.mix_plus(mix, None, None, &[norm]);
+        } else {
+            let wide = Grid::Wide {
+                groups: 1,
+                threads: 256,
+            };
+            encoder.run("depth_mix", [None, None], &mix, wide);
+            encoder.norm_into(
+                mixed,
+                hidden,
+                1,
+                e,
+                false,
+                hp.rms_eps,
+                NONE,
+                graph.output_norm,
+            );
+        }
         encoder.probe("result_norm", -1, hidden, e);
 
         let Encoder {
