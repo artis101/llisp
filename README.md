@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/artis101/llisp/main/docs/logo-dark.svg?v=2">
-  <img src="https://raw.githubusercontent.com/artis101/llisp/main/docs/logo.svg?v=2" alt="LLisp" width="240">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/artis101/llisp/6831cd94b994e4f78c4de2dc748d25f48fe6d543/docs/logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/artis101/llisp/6831cd94b994e4f78c4de2dc748d25f48fe6d543/docs/logo.svg" alt="LLisp" width="240">
 </picture>
 
 # LLisp
