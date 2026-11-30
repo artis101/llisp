@@ -95,6 +95,7 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Q8_0, include_str!("../kernels/gpu/q8_0.metal"), "matvec_q8_0").tiled(),
     Matvec::new(Format::F16, include_str!("../kernels/gpu/f16.metal"), "matvec_f16").align(2).tiled(),
     Matvec::new(Format::F32, include_str!("../kernels/gpu/f32.metal"), "matvec_f32").align(4).tiled(),
+    Matvec::new(Format::Bf16, include_str!("../kernels/gpu/bf16.metal"), "matvec_bf16").align(2).tiled(),
     // MATVEC-KERNELS: one line per format, added with its shader.
     Matvec::new(Format::Q2_0, include_str!("../kernels/gpu/q2_0.metal"), "matvec_q2_0").align(2).tiled(),
     Matvec::new(Format::Nvfp4, include_str!("../kernels/gpu/nvfp4.metal"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
@@ -147,6 +148,7 @@ const GRAPH: &[&str] = &[
     "norm_rows",
     "norm_wide",
     "depth_mix",
+    "control_down",
     "control",
     "conv",
     "conv_keep",
@@ -612,6 +614,7 @@ impl Gpu {
             command,
             encoder,
             half: false,
+            started: std::time::Instant::now(),
         })
     }
 }
@@ -622,6 +625,8 @@ pub struct Batch<'g> {
     command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
     half: bool,
+    /// When collecting began, for the profile.
+    started: std::time::Instant,
 }
 
 impl Batch<'_> {
@@ -982,22 +987,13 @@ impl Batch<'_> {
     /// `what`, and starts a new command buffer.
     fn profiled(&mut self, what: &str) {
         let Some(profile) = profile() else { return };
+        if whole() {
+            return;
+        }
         self.encoder.endEncoding();
         self.command.commit();
         self.command.waitUntilCompleted();
-        // SAFETY: two properties of a completed command buffer, each a
-        // double of seconds.
-        let seconds = unsafe {
-            let end: f64 = objc2::msg_send![&*self.command, GPUEndTime];
-            let start: f64 = objc2::msg_send![&*self.command, GPUStartTime];
-            end - start
-        };
-        {
-            let mut times = profile.lock().unwrap();
-            let entry = times.entry(what.to_string()).or_insert((0, 0.0));
-            entry.0 += 1;
-            entry.1 += seconds;
-        }
+        note(profile, what, device_seconds(&self.command));
         let command = self.gpu.queue.commandBuffer().expect("a command buffer");
         let encoder = command.computeCommandEncoder().expect("an encoder");
         self.command = command;
@@ -1007,8 +1003,15 @@ impl Batch<'_> {
     /// Runs everything collected, in order, and waits for it.
     pub fn run(self) -> Result<()> {
         self.encoder.endEncoding();
+        let collected = self.started.elapsed().as_secs_f64();
+        let committed = std::time::Instant::now();
         self.command.commit();
         self.command.waitUntilCompleted();
+        if let (Some(profile), true) = (profile(), whole()) {
+            note(profile, "(collecting)", collected);
+            note(profile, "(waiting)", committed.elapsed().as_secs_f64());
+            note(profile, "(on the device)", device_seconds(&self.command));
+        }
         if self.command.status() != MTLCommandBufferStatus::Completed {
             let why = self
                 .command
@@ -1023,9 +1026,36 @@ impl Batch<'_> {
 
 type Profile = std::sync::Mutex<std::collections::BTreeMap<String, (usize, f64)>>;
 
+/// The device's time for a completed command buffer, in seconds.
+fn device_seconds(command: &ProtocolObject<dyn MTLCommandBuffer>) -> f64 {
+    // SAFETY: two properties of a completed command buffer, each a double
+    // of seconds.
+    unsafe {
+        let end: f64 = objc2::msg_send![command, GPUEndTime];
+        let start: f64 = objc2::msg_send![command, GPUStartTime];
+        end - start
+    }
+}
+
+fn note(profile: &Profile, what: &str, seconds: f64) {
+    let mut times = profile.lock().unwrap();
+    let entry = times.entry(what.to_string()).or_insert((0, 0.0));
+    entry.0 += 1;
+    entry.1 += seconds;
+}
+
+/// `LLISP_PROFILE=whole` leaves a batch one command buffer and keeps
+/// three times for it instead: collecting its kernel runs, waiting for it
+/// once committed, and what of the wait the device spent running it.
+fn whole() -> bool {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WHOLE.get_or_init(|| std::env::var_os("LLISP_PROFILE").is_some_and(|v| v == "whole"))
+}
+
 /// With `LLISP_PROFILE` set, every kernel runs in a command buffer of its
 /// own and the device's time for it is kept by kernel: slower in all, and
-/// it says where a batch's time goes.
+/// it says where a batch's time goes. A lone kernel takes longer than it
+/// adds to a batch, the small ones several times longer.
 fn profile() -> Option<&'static Profile> {
     static PROFILE: std::sync::OnceLock<Option<Profile>> = std::sync::OnceLock::new();
     PROFILE

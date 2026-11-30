@@ -13,6 +13,21 @@
 // input that is not there. Buffers 2 and 3 are a kernel's own extras and
 // buffer 4 its parameters.
 //
+// The loop's gates read their matrices from the constants, or, where the
+// host found nothing in the low half of any of their floats, from n: the
+// top halves alone (see bf16.metal), which is half the memory to fetch and
+// the same numbers. A kernel's `narrow` says which, and its offsets are
+// then counted in halves.
+
+// The float whose top half is `bits`.
+static inline float widened(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+static inline float4 widened4(device const ushort *v) {
+    return as_type<float4>(uint4(ushort4(*(device const packed_ushort4 *)v)) << 16);
+}
+//
 // A batch of positions goes through each step together. Every position
 // has its own working memory with the same layout, `step` floats after
 // the one before (buffer 5), and the grid's third dimension is the
@@ -133,8 +148,10 @@ kernel void norm_wide(device float *m [[buffer(0)]],
 
 // ---------------------------------------------------------------------
 // Attention over depth. One threadgroup per query. Each of up to 8
-// states is `e` floats in m, already normalized; the output for query q
-// is the states averaged with weights softmax(state . query / sqrt(e)).
+// states is `e` floats in m, normalized already but for the last, which
+// is normalized here, as `norm_wide` would (mode 0, with `eps`); the
+// output for query q is the states averaged with weights
+// softmax(state . query / sqrt(e)).
 
 struct MixParams {
     uint e;
@@ -143,6 +160,7 @@ struct MixParams {
     uint query;     // in c: `queries` runs of e
     uint dst;       // in m: `queries` runs of e
     uint state[8];  // in m
+    float eps;
 };
 
 kernel void depth_mix(device float *m [[buffer(0)]],
@@ -159,10 +177,29 @@ kernel void depth_mix(device float *m [[buffer(0)]],
     const uint threads = uint(groups) * LANES;
     const uint q = group.x;
     device const float *query = c + p.query + q * p.e;
+    // The last state's norm, added up as `norm_wide` adds it.
+    const uint last = p.states - 1;
+    float square = 0.0f;
+    for (uint i = tid; i < p.e; i += threads) {
+        const float v = m[p.state[last] + i];
+        square += v * v;
+    }
+    const float squares = simd_sum(square);
+    if (lane == 0) {
+        part[sg] = squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float whole = 0.0f;
+    for (uint g = 0; g < groups; g++) {
+        whole += part[g];
+    }
+    const float norm = 1.0f / sqrt(whole / float(p.e) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 0; s < p.states; s++) {
+        const float by = s == last ? norm : 1.0f;
         float sum = 0.0f;
         for (uint i = tid; i < p.e; i += threads) {
-            sum += m[p.state[s] + i] * query[i];
+            sum += (m[p.state[s] + i] * by) * query[i];
         }
         const float mine = simd_sum(sum);
         if (lane == 0) {
@@ -190,7 +227,8 @@ kernel void depth_mix(device float *m [[buffer(0)]],
     for (uint i = tid; i < p.e; i += threads) {
         float out = 0.0f;
         for (uint s = 0; s < p.states; s++) {
-            out += score[s] * inv * m[p.state[s] + i];
+            const float by = s == last ? norm : 1.0f;
+            out += score[s] * inv * (m[p.state[s] + i] * by);
         }
         m[p.dst + q * p.e + i] = out;
     }
@@ -209,13 +247,87 @@ struct ControlParams {
     uint cur;
     uint message;
     uint g;
-    uint gain;      // in c: e rows of rank
-    uint forget;    // in c: e rows of rank
+    uint gain;      // in c, or n: e rows of rank
+    uint forget;    // in c, or n: e rows of rank
     uint dst;
+    uint narrow;
 };
+
+// The gate's g for every position of the batch: DOWN [norm(cur);
+// norm(message)], `rank` floats, with DOWN's rows of 2 e in c. One SIMD
+// group per row, run once for the whole batch: a row is read once however
+// many positions there are. Neither norm is written anywhere: each is one
+// factor for its half of the row, found here and added up as `norm_wide`
+// adds it with eight SIMD groups, and the row's sum is added up as the
+// product kernel for plain floats adds it. `e` is a multiple of 8.
+
+struct DownParams {
+    uint e;
+    uint rank;
+    uint cur;
+    uint message;
+    uint weight;    // in c, or n: rank rows of 2 e
+    uint dst;       // in m: rank floats
+    float eps;
+    uint batch;
+    uint narrow;
+};
+
+#define NORM_GROUPS 8
+
+kernel void control_down(device float *m [[buffer(0)]],
+                         device const float *c [[buffer(1)]],
+                         device const ushort *n [[buffer(2)]],
+                         constant DownParams &p [[buffer(4)]],
+                         constant Spread &sp [[buffer(5)]],
+                         uint3 group [[threadgroup_position_in_grid]],
+                         ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = group.x;
+    device const float *w = c + p.weight + ulong(row) * 2 * p.e;
+    device const ushort *w16 = n + p.weight + ulong(row) * 2 * p.e;
+    for (uint b = 0; b < p.batch; b++) {
+        device float *mine = m + ulong(b) * sp.step;
+        float scale[2];
+        for (uint half_of = 0; half_of < 2; half_of++) {
+            device const float *src = mine + (half_of == 0 ? p.cur : p.message);
+            float total = 0.0f;
+            for (uint g = 0; g < NORM_GROUPS; g++) {
+                float sum = 0.0f;
+                for (uint i = g * LANES + lane; i < p.e; i += NORM_GROUPS * LANES) {
+                    const float v = src[i];
+                    sum += v * v;
+                }
+                total += simd_sum(sum);
+            }
+            scale[half_of] = 1.0f / sqrt(total / float(p.e) + p.eps);
+        }
+        float sum = 0.0f;
+        for (uint i = lane * 8; i + 8 <= 2 * p.e; i += LANES * 8) {
+            const bool first = i < p.e;
+            device const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
+            const float by = first ? scale[0] : scale[1];
+            float4 lo, hi;
+            x8(x, lo, hi);
+            float4 w_lo, w_hi;
+            if (p.narrow != 0) {
+                w_lo = widened4(w16 + i);
+                w_hi = widened4(w16 + i + 4);
+            } else {
+                w_lo = float4(*(device const packed_float4 *)(w + i));
+                w_hi = float4(*(device const packed_float4 *)(w + i + 4));
+            }
+            sum += dot(lo * by, w_lo) + dot(hi * by, w_hi);
+        }
+        const float total = simd_sum(sum);
+        if (lane == 0) {
+            mine[p.dst + row] = total;
+        }
+    }
+}
 
 kernel void control(device float *m [[buffer(0)]],
                     device const float *c [[buffer(1)]],
+                    device const ushort *n [[buffer(2)]],
                     constant ControlParams &p [[buffer(4)]],
                     constant Spread &sp [[buffer(5)]],
                     uint3 at [[thread_position_in_grid]]) {
@@ -226,10 +338,18 @@ kernel void control(device float *m [[buffer(0)]],
     POSITION(at.z)
     float gain = 0.0f;
     float forget = 0.0f;
-    for (uint r = 0; r < p.rank; r++) {
-        const float g = m[p.g + r];
-        gain += c[p.gain + i * p.rank + r] * g;
-        forget += c[p.forget + i * p.rank + r] * g;
+    if (p.narrow != 0) {
+        for (uint r = 0; r < p.rank; r++) {
+            const float g = m[p.g + r];
+            gain += widened(n[p.gain + i * p.rank + r]) * g;
+            forget += widened(n[p.forget + i * p.rank + r]) * g;
+        }
+    } else {
+        for (uint r = 0; r < p.rank; r++) {
+            const float g = m[p.g + r];
+            gain += c[p.gain + i * p.rank + r] * g;
+            forget += c[p.forget + i * p.rank + r] * g;
+        }
     }
     const float cur = m[p.cur + i];
     m[p.dst + i] = (cur - tanh(forget) * cur) + tanh(gain) * m[p.message + i];
@@ -242,7 +362,9 @@ kernel void control(device float *m [[buffer(0)]],
 // The three inputs before a position's own are those of the positions
 // before it: batch-mates' where there are that many, and otherwise the
 // channel's history (buffer 2, three floats per channel, oldest first),
-// which is what the batch found and is not written here.
+// which is what the batch found and is written here only for a batch of
+// one position, whose history afterwards is what it read, moved on by
+// its own input; a longer batch leaves that to `conv_keep`.
 //
 // `taps`, if there, are input-dependent taps in m, four per head, indexed
 // by lag; the weights in c are four per channel, in time order. `add`, if
@@ -263,7 +385,7 @@ struct ConvParams {
 
 kernel void conv(device float *m [[buffer(0)]],
                  device const float *c [[buffer(1)]],
-                 device const float *history [[buffer(2)]],
+                 device float *history [[buffer(2)]],
                  constant ConvParams &p [[buffer(4)]],
                  constant Spread &sp [[buffer(5)]],
                  uint3 at [[thread_position_in_grid]]) {
@@ -273,7 +395,7 @@ kernel void conv(device float *m [[buffer(0)]],
     }
     const uint b = at.z;
     POSITION(b)
-    device const float *cell = history + (p.history + ch) * 3;
+    device float *cell = history + (p.history + ch) * 3;
     device const float *mine = m + p.src + ch;
     const float cur = mine[0];
     // Lag 3, 2, 1: from the batch when it reaches back that far.
@@ -291,10 +413,15 @@ kernel void conv(device float *m [[buffer(0)]],
         out += m[p.add + ch];
     }
     m[p.dst + ch] = out;
+    if (p.batch == 1) {
+        cell[0] = x1;
+        cell[1] = x2;
+        cell[2] = cur;
+    }
 }
 
 // The history after the batch: the last three inputs of each channel.
-// One thread per channel, run once for the whole batch, after `conv`.
+// One thread per channel, run once for a batch of several, after `conv`.
 kernel void conv_keep(device const float *m [[buffer(0)]],
                       device float *history [[buffer(2)]],
                       constant ConvParams &p [[buffer(4)]],
@@ -552,6 +679,11 @@ kernel void softcap(device float *values [[buffer(2)]],
 // in the order. From the router's `n` logits in m: the `k` experts
 // with the highest sigmoid + bias (ties to the lower index), written as
 // uints, and their weights: the sigmoids, normalized to sum to `scale`.
+//
+// For one position alone it writes the job table of the product kernels
+// too (see `bucket`, which does it for a batch): a job for each chosen
+// expert, in the order chosen, in the table for the matvec kernels at
+// `rows`, which has room for `jobs`, and none in the one at `tiles`.
 
 struct TopkParams {
     uint n;
@@ -561,7 +693,12 @@ struct TopkParams {
     uint ids;       // in m, as uints
     uint weights;   // in m
     float scale;
+    uint rows;      // in m, as uints, or NONE
+    uint jobs;
+    uint tiles;     // in m, as uints
 };
+
+#define MAX_EXPERTS 256
 
 kernel void topk(device float *m [[buffer(0)]],
                  device const float *c [[buffer(1)]],
@@ -570,15 +707,19 @@ kernel void topk(device float *m [[buffer(0)]],
                  uint3 group [[threadgroup_position_in_grid]],
                  uint e [[thread_index_in_threadgroup]]) {
     threadgroup float chosen[8];
+    threadgroup float ranks[MAX_EXPERTS];
     POSITION(group.z)
     const bool real = e < p.n;
     const float prob = real ? 1.0f / (1.0f + exp(-m[p.logits + e])) : 0.0f;
     const float rank = p.bias != NONE && real ? prob + c[p.bias + e] : prob;
+    if (real) {
+        ranks[e] = rank;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     // How many experts come before this one.
     uint place = 0;
     for (uint j = 0; j < p.n; j++) {
-        const float other_prob = 1.0f / (1.0f + exp(-m[p.logits + j]));
-        const float other = p.bias != NONE ? other_prob + c[p.bias + j] : other_prob;
+        const float other = ranks[j];
         place += uint(other > rank || (other == rank && j < e));
     }
     const bool taken = real && place < p.k;
@@ -595,6 +736,21 @@ kernel void topk(device float *m [[buffer(0)]],
         ((device uint *)(m + p.ids))[place] = e;
         m[p.weights + place] = prob / sum * p.scale;
     }
+    if (p.rows != NONE) {
+        device uint *u = (device uint *)m;
+        if (e == 0) {
+            u[p.rows] = min(p.k, p.n);
+            u[p.tiles] = 0;
+        }
+        if (taken) {
+            // One (position, slot) pair: this position's slot `place`.
+            const uint list = p.rows + 1 + 3 * p.jobs + place;
+            u[p.rows + 1 + 3 * place] = e;
+            u[p.rows + 2 + 3 * place] = 1;
+            u[p.rows + 3 + 3 * place] = list;
+            u[list] = place;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -609,8 +765,6 @@ kernel void topk(device float *m [[buffer(0)]],
 // job of the second. A table is how many jobs it has and then three uints
 // for each, with room for `jobs` of them, and after it each job's list of
 // position * used + slot, in order; jobs are in the experts' order.
-
-#define MAX_EXPERTS 256
 
 struct BucketTable {
     uint at;        // in m, as uints

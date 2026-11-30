@@ -68,7 +68,8 @@ struct MatvecParams {
             return; \
         } \
         expert = table[1 + 3 * job]; \
-        turns = table[2 + 3 * job]; \
+        /* Never more than there are pairs, whatever the table says. */ \
+        turns = min(table[2 + 3 * job], p.batch * p.used); \
         entries = table[3 + 3 * job]; \
     } \
     w += ulong(expert) * p.expert_bytes; \

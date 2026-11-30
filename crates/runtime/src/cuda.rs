@@ -89,6 +89,7 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Q8_0, include_str!("../kernels/cuda/q8_0.cu"), "matvec_q8_0").tiled(),
     Matvec::new(Format::F16, include_str!("../kernels/cuda/f16.cu"), "matvec_f16").align(2).tiled(),
     Matvec::new(Format::F32, include_str!("../kernels/cuda/f32.cu"), "matvec_f32").align(4).tiled(),
+    Matvec::new(Format::Bf16, include_str!("../kernels/cuda/bf16.cu"), "matvec_bf16").align(2).tiled(),
     // MATVEC-KERNELS: one line per format, added with its kernel.
     Matvec::new(Format::Q2_0, include_str!("../kernels/cuda/q2_0.cu"), "matvec_q2_0").align(2).tiled(),
     Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
@@ -128,6 +129,7 @@ const GRAPH: &[&str] = &[
     "norm_rows",
     "norm_wide",
     "depth_mix",
+    "control_down",
     "control",
     "conv",
     "conv_keep",

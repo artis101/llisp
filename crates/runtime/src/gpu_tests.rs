@@ -126,6 +126,14 @@ fn any_weights(format: Format, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
             .iter()
             .flat_map(|&b| ((f32::from(b) - 127.5) / 96.0).to_le_bytes())
             .collect(),
+        // The top halves of the plain floats above.
+        Format::Bf16 => noise(rows * cols, seed)
+            .iter()
+            .flat_map(|&b| {
+                let top = ((f32::from(b) - 127.5) / 96.0).to_bits() >> 16;
+                (top as u16).to_le_bytes()
+            })
+            .collect(),
         Format::F16 => {
             let mut weights = noise(rows * cols * 2, seed);
             for half in weights.chunks_exact_mut(2) {

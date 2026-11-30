@@ -50,7 +50,11 @@ extern "C" __global__ void matmat(MATVEC_ARGS) {
             return;
         }
         expert = table[1 + 3 * job];
-        n = table[2 + 3 * job];
+        // Never more than a tile holds, whatever the table says.
+        n = min(table[2 + 3 * job], (uint)TILE_PAIRS);
+        if (n == 0) {
+            return;
+        }
         entries = table[3 + 3 * job];
     } else {
         n = min((uint)TILE_PAIRS, p.batch - TILE_PAIRS * job);

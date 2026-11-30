@@ -139,8 +139,10 @@ extern "C" __global__ void norm_wide(float *m, const float *c, const float *, co
 
 // ---------------------------------------------------------------------
 // Attention over depth. One wide block per query. Each of up to 8 states
-// is `e` floats in m, already normalized; the output for query q is the
-// states averaged with weights softmax(state . query / sqrt(e)).
+// is `e` floats in m, normalized already but for the last, which is
+// normalized here, as `norm_wide` would (mode 0, with `eps`, spread over
+// as many threads); the output for query q is the states averaged with
+// weights softmax(state . query / sqrt(e)).
 
 struct MixParams {
     uint e;
@@ -149,6 +151,7 @@ struct MixParams {
     uint query;     // in c: `queries` runs of e
     uint dst;       // in m: `queries` runs of e
     uint state[8];  // in m
+    float eps;
 };
 
 extern "C" __global__ void depth_mix(float *m, const float *c, const float *, const float *,
@@ -162,10 +165,29 @@ extern "C" __global__ void depth_mix(float *m, const float *c, const float *, co
     const uint threads = blockDim.x;
     const uint q = blockIdx.x;
     const float *query = c + p.query + q * p.e;
+    // The last state's norm, added up as `norm_wide` adds it.
+    const uint last = p.states - 1;
+    float square = 0.0f;
+    for (uint i = tid; i < p.e; i += threads) {
+        const float v = m[p.state[last] + i];
+        square += v * v;
+    }
+    const float squares = warp_sum(square);
+    if (lane == 0) {
+        part[sg] = squares;
+    }
+    __syncthreads();
+    float whole = 0.0f;
+    for (uint g = 0; g < groups; g++) {
+        whole += part[g];
+    }
+    const float norm = 1.0f / sqrtf(whole / (float)p.e + p.eps);
+    __syncthreads();
     for (uint s = 0; s < p.states; s++) {
         float sum = 0.0f;
         for (uint i = tid; i < p.e; i += threads) {
-            sum += m[p.state[s] + i] * query[i];
+            const float v = m[p.state[s] + i];
+            sum += (s == last ? v * norm : v) * query[i];
         }
         const float mine = warp_sum(sum);
         if (lane == 0) {
@@ -193,14 +215,17 @@ extern "C" __global__ void depth_mix(float *m, const float *c, const float *, co
     for (uint i = tid; i < p.e; i += threads) {
         float out = 0.0f;
         for (uint s = 0; s < p.states; s++) {
-            out += score[s] * inv * m[p.state[s] + i];
+            const float v = m[p.state[s] + i];
+            out += score[s] * inv * (s == last ? v * norm : v);
         }
         m[p.dst + q * p.e + i] = out;
     }
 }
 
 // ---------------------------------------------------------------------
-// The loop's gate. One thread per value.
+// The loop's gate. One thread per value. With `narrow`, its matrices
+// (and DOWN's, for `control_down`) are BF16 in the first extra, `n`,
+// counted in halves; otherwise plain floats in c.
 //
 // out = (cur - tanh(FORGET g) * cur) + tanh(GAIN g) * message
 //
@@ -212,12 +237,73 @@ struct ControlParams {
     uint cur;
     uint message;
     uint g;
-    uint gain;      // in c: e rows of rank
-    uint forget;    // in c: e rows of rank
+    uint gain;      // in c, or n: e rows of rank
+    uint forget;    // in c, or n: e rows of rank
     uint dst;
+    uint narrow;    // gain and forget are in n, as BF16
 };
 
-extern "C" __global__ void control(float *m, const float *c, const float *, const float *,
+// The gate's g for every position of the batch: DOWN [norm(cur);
+// norm(message)], `rank` floats, with DOWN's rows of 2 e in c or n. One block
+// of a warp per row, run once for the whole batch: a row is read once
+// however many positions there are. Neither norm is written anywhere:
+// each is one factor for its half of the row, found here and added up as
+// `norm_wide` adds it with eight warps, and the row's sum is added up as
+// `matvec_f32` adds it, four values at a time. `e` is a multiple of 8.
+
+struct DownParams {
+    uint e;
+    uint rank;
+    uint cur;
+    uint message;
+    uint weight;    // in c, or n: rank rows of 2 e
+    uint dst;       // in m: rank floats
+    float eps;
+    uint batch;
+    uint narrow;    // the weights are in n, as BF16
+};
+
+#define NORM_GROUPS 8
+
+extern "C" __global__ void control_down(float *m, const float *c, const ushort *n, const float *,
+                                        DownParams p, uint step) {
+    const uint lane = threadIdx.x;
+    const uint row = blockIdx.x;
+    const float *w = c + p.weight + (ulong)row * 2 * p.e;
+    const ushort *w16 = n + p.weight + (ulong)row * 2 * p.e;
+    for (uint b = 0; b < p.batch; b++) {
+        float *mine = m + (ulong)b * step;
+        float scale[2];
+        for (uint half_of = 0; half_of < 2; half_of++) {
+            const float *src = mine + (half_of == 0 ? p.cur : p.message);
+            float total = 0.0f;
+            for (uint g = 0; g < NORM_GROUPS; g++) {
+                float sum = 0.0f;
+                for (uint i = g * LANES + lane; i < p.e; i += NORM_GROUPS * LANES) {
+                    const float v = src[i];
+                    sum += v * v;
+                }
+                total += warp_sum(sum);
+            }
+            scale[half_of] = 1.0f / sqrtf(total / (float)p.e + p.eps);
+        }
+        float sum = 0.0f;
+        for (uint u = lane; u < 2 * p.e / 4; u += LANES) {
+            const uint i = 4 * u;
+            const bool first = i < p.e;
+            const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
+            const float by = first ? scale[0] : scale[1];
+            const float4 weights = p.narrow != 0 ? widened4(w16 + i) : x4(w + i);
+            sum += dot(weights, x4(x) * by);
+        }
+        const float total = warp_sum(sum);
+        if (lane == 0) {
+            mine[p.dst + row] = total;
+        }
+    }
+}
+
+extern "C" __global__ void control(float *m, const float *c, const ushort *n, const float *,
                                    ControlParams p, uint step) {
     const uint i = FLAT_X;
     if (i >= p.e) {
@@ -226,10 +312,18 @@ extern "C" __global__ void control(float *m, const float *c, const float *, cons
     POSITION(blockIdx.z)
     float gain = 0.0f;
     float forget = 0.0f;
-    for (uint r = 0; r < p.rank; r++) {
-        const float g = m[p.g + r];
-        gain += c[p.gain + i * p.rank + r] * g;
-        forget += c[p.forget + i * p.rank + r] * g;
+    if (p.narrow != 0) {
+        for (uint r = 0; r < p.rank; r++) {
+            const float g = m[p.g + r];
+            gain += widened(n[p.gain + i * p.rank + r]) * g;
+            forget += widened(n[p.forget + i * p.rank + r]) * g;
+        }
+    } else {
+        for (uint r = 0; r < p.rank; r++) {
+            const float g = m[p.g + r];
+            gain += c[p.gain + i * p.rank + r] * g;
+            forget += c[p.forget + i * p.rank + r] * g;
+        }
     }
     const float cur = m[p.cur + i];
     m[p.dst + i] = (cur - tanhf(forget) * cur) + tanhf(gain) * m[p.message + i];
@@ -242,7 +336,9 @@ extern "C" __global__ void control(float *m, const float *c, const float *, cons
 // The three inputs before a position's own are those of the positions
 // before it: batch-mates' where there are that many, and otherwise the
 // channel's history (the first extra, three floats per channel, oldest
-// first), which is what the batch found and is not written here.
+// first), which is what the batch found and is written here only for a
+// batch of one position, whose history afterwards is what it read, moved
+// on by its own input; a longer batch leaves that to `conv_keep`.
 //
 // `taps`, if there, are input-dependent taps in m, four per head, indexed
 // by lag; the weights in c are four per channel, in time order. `add`, if
@@ -261,7 +357,7 @@ struct ConvParams {
     uint batch;     // positions, for `conv_keep`
 };
 
-extern "C" __global__ void conv(float *m, const float *c, const float *history, const float *,
+extern "C" __global__ void conv(float *m, const float *c, float *history, const float *,
                                 ConvParams p, uint step) {
     const uint ch = FLAT_X;
     if (ch >= p.channels) {
@@ -269,7 +365,7 @@ extern "C" __global__ void conv(float *m, const float *c, const float *history, 
     }
     const uint b = blockIdx.z;
     POSITION(b)
-    const float *cell = history + (p.history + ch) * 3;
+    float *cell = history + (p.history + ch) * 3;
     const float *mine = m + p.src + ch;
     const float cur = mine[0];
     // Lag 3, 2, 1: from the batch when it reaches back that far.
@@ -287,10 +383,15 @@ extern "C" __global__ void conv(float *m, const float *c, const float *history, 
         out += m[p.add + ch];
     }
     m[p.dst + ch] = out;
+    if (p.batch == 1) {
+        cell[0] = x1;
+        cell[1] = x2;
+        cell[2] = cur;
+    }
 }
 
 // The history after the batch: the last three inputs of each channel.
-// One thread per channel, run once for the whole batch, after `conv`.
+// One thread per channel, run once for a batch of several, after `conv`.
 extern "C" __global__ void conv_keep(float *m, const float *, float *history, const float *,
                                      ConvParams p, uint step) {
     const uint ch = FLAT_X;
@@ -536,6 +637,11 @@ extern "C" __global__ void softcap(float *, const float *, float *values, const 
 // the order. From the router's `n` logits in m: the `k` experts with the
 // highest sigmoid + bias (ties to the lower index), written as uints, and
 // their weights: the sigmoids, normalized to sum to `scale`.
+//
+// For one position alone it writes the job table of the product kernels
+// too (see `bucket`, which does it for a batch): a job for each chosen
+// expert, in the order chosen, in the table for the matvec kernels at
+// `rows`, which has room for `jobs`, and none in the one at `tiles`.
 
 struct TopkParams {
     uint n;
@@ -545,21 +651,30 @@ struct TopkParams {
     uint ids;       // in m, as uints
     uint weights;   // in m
     float scale;
+    uint rows;      // in m, as uints, or NONE
+    uint jobs;
+    uint tiles;     // in m, as uints
 };
+
+#define MAX_EXPERTS 256
 
 extern "C" __global__ void topk(float *m, const float *c, const float *, const float *,
                                 TopkParams p, uint step) {
     __shared__ float chosen[8];
+    __shared__ float ranks[MAX_EXPERTS];
     POSITION(blockIdx.z)
     const uint e = threadIdx.x;
     const bool real = e < p.n;
     const float prob = real ? 1.0f / (1.0f + expf(-m[p.logits + e])) : 0.0f;
     const float rank = p.bias != NONE && real ? prob + c[p.bias + e] : prob;
+    if (real) {
+        ranks[e] = rank;
+    }
+    __syncthreads();
     // How many experts come before this one.
     uint place = 0;
     for (uint j = 0; j < p.n; j++) {
-        const float other_prob = 1.0f / (1.0f + expf(-m[p.logits + j]));
-        const float other = p.bias != NONE ? other_prob + c[p.bias + j] : other_prob;
+        const float other = ranks[j];
         place += (uint)(other > rank || (other == rank && j < e));
     }
     const bool taken = real && place < p.k;
@@ -576,6 +691,21 @@ extern "C" __global__ void topk(float *m, const float *c, const float *, const f
         ((uint *)(m + p.ids))[place] = e;
         m[p.weights + place] = prob / sum * p.scale;
     }
+    if (p.rows != NONE) {
+        uint *u = (uint *)m;
+        if (e == 0) {
+            u[p.rows] = min(p.k, p.n);
+            u[p.tiles] = 0;
+        }
+        if (taken) {
+            // One (position, slot) pair: this position's slot `place`.
+            const uint list = p.rows + 1 + 3 * p.jobs + place;
+            u[p.rows + 1 + 3 * place] = e;
+            u[p.rows + 2 + 3 * place] = 1;
+            u[p.rows + 3 + 3 * place] = list;
+            u[list] = place;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -590,8 +720,6 @@ extern "C" __global__ void topk(float *m, const float *c, const float *, const f
 // job of the second. A table is how many jobs it has and then three uints
 // for each, with room for `jobs` of them, and after it each job's list of
 // position * used + slot, in order; jobs are in the experts' order.
-
-#define MAX_EXPERTS 256
 
 struct BucketTable {
     uint at;        // in m, as uints

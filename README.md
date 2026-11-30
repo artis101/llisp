@@ -26,7 +26,7 @@ graph, tokenizer, chat format, grammar-constrained sampling and image
 projector are written here, and the heavy products run in Metal kernels on
 the weights as the file stores them. It was built against llama.cpp as the
 reference and is measured against recordings of it; llama.cpp is not needed
-to run. On an M4 Mac mini it generates about 20 tokens a second with Inkling 2
+to run. On an M4 Mac mini it generates about 21 tokens a second with Inkling 2
 Mini, which is what llama.cpp reaches on the same machine. A remote
 `llama-server` can still be used instead, behind the same interface.
 
@@ -182,7 +182,7 @@ Each of these is a type or a test, not a convention.
   precision, where llama.cpp reaches about 90 in half precision. With
   `LLISP_HALF` set the batches' products are multiplied in half precision
   too, good to three digits each. Generation is one position at a time,
-  about 20 a second, 18 at 4,000 positions. Images are projected on the
+  about 21 a second, 18 at 4,000 positions. Images are projected on the
   GPU, about a second for a 1280x720 frame. `LLISP_TIMING` prints where
   each turn's time went. Under a grammar, a token the grammar leaves
   no choice about is taken without asking the model, and only the tokens

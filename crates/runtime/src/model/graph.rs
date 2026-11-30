@@ -19,6 +19,8 @@
 //! values, as halves like the reference keeps them, and its convolution
 //! history.
 
+use std::cell::RefCell;
+
 use llisp_engine::Result;
 
 use super::{Dense, Experts, Head, Layer, Loop, Model, accel::Accel};
@@ -82,6 +84,13 @@ struct LoopConsts {
 /// The model's small tensors on the device, and where each is.
 pub(crate) struct Graph {
     c: Floats,
+    /// The routers and the loop's gates as the top halves of their
+    /// floats, two to a float of this, when `narrow`: half the memory for
+    /// a position to fetch, and the same numbers. One float otherwise.
+    n: Floats,
+    /// Whether none of those floats has anything in its low half, as when
+    /// the model was made in BF16 and its file widened them.
+    narrow: bool,
     layers: Vec<LayerConsts>,
     output_res_query: u32,
     output_norm: u32,
@@ -133,13 +142,38 @@ impl Graph {
                 && layer.gate_up.dev.is_some()
                 && layer.down.dev.is_some()
         });
-        if !ready || model.hp.n_expert_used > 8 || model.hp.head_dim > 128 {
+        if !ready
+            || model.hp.n_expert_used > 8
+            || model.hp.n_expert > 256
+            || model.hp.head_dim > 128
+        {
             return Ok(None);
         }
-        let mut c: Vec<f32> = Vec::new();
-        let mut put = |values: &[f32]| -> u32 {
+        let top_halves = |dense: &Dense| dense.w.iter().all(|v| v.to_bits() & 0xffff == 0);
+        let narrow = model.layers.iter().all(|layer| {
+            top_halves(&layer.router)
+                && layer.looped.as_ref().is_none_or(|looped| {
+                    let gates = looped.down.iter().chain(&looped.gain);
+                    gates.chain(&looped.forget).all(top_halves)
+                })
+        });
+        let c: RefCell<Vec<f32>> = RefCell::default();
+        let n: RefCell<Vec<u16>> = RefCell::default();
+        let put = |values: &[f32]| -> u32 {
+            let mut c = c.borrow_mut();
             let at = c.len() as u32;
             c.extend_from_slice(values);
+            at
+        };
+        // Where a router or a gate goes: among the halves, counted in
+        // halves, or among the constants.
+        let gate = |values: &[f32]| -> u32 {
+            if !narrow {
+                return put(values);
+            }
+            let mut n = n.borrow_mut();
+            let at = n.len() as u32;
+            n.extend(values.iter().map(|v| (v.to_bits() >> 16) as u16));
             at
         };
         let ones = put(&vec![1.0; model.hp.n_expert]);
@@ -165,7 +199,7 @@ impl Graph {
                     attn_post_conv: put(&layer.attn_post_conv),
                     ffn_post_conv: put(&layer.ffn_post_conv),
                     input_norm,
-                    attn_res_query: layer.attn_res_query.as_deref().map(&mut put),
+                    attn_res_query: layer.attn_res_query.as_deref().map(put),
                     ffn_res_query: put(&layer.ffn_res_query),
                     ffn_norm: put(&layer.ffn_norm),
                     sink: put(&layer.sink.w),
@@ -173,25 +207,40 @@ impl Graph {
                         .conv_proj
                         .as_ref()
                         .map(|[k, v]| [put(&k.w), put(&v.w)]),
-                    router: put(&layer.router.w),
-                    probs_b: layer.probs_b.as_deref().map_or(none, &mut put),
-                    gate_up_scale: layer.gate_up.scale.as_deref().map_or(ones, &mut put),
-                    down_scale: layer.down.scale.as_deref().map_or(ones, &mut put),
+                    router: gate(&layer.router.w),
+                    probs_b: layer.probs_b.as_deref().map_or(none, put),
+                    gate_up_scale: layer.gate_up.scale.as_deref().map_or(ones, put),
+                    down_scale: layer.down.scale.as_deref().map_or(ones, put),
                     looped: layer.looped.as_ref().map(|looped: &Loop| LoopConsts {
                         msg_query: put(&looped.msg_query),
-                        down: std::array::from_fn(|i| put(&looped.down[i].w)),
-                        gain: std::array::from_fn(|i| put(&looped.gain[i].w)),
-                        forget: std::array::from_fn(|i| put(&looped.forget[i].w)),
+                        down: std::array::from_fn(|i| gate(&looped.down[i].w)),
+                        gain: std::array::from_fn(|i| gate(&looped.gain[i].w)),
+                        forget: std::array::from_fn(|i| gate(&looped.forget[i].w)),
                     }),
                 }
             })
             .collect();
         let output_res_query = put(&model.output_res_query);
         let output_norm = put(&model.output_norm);
+        let c = c.into_inner();
         let mut constants = accel.gpu.floats(c.len())?;
         constants.set(&c);
+        // Two halves to a float, the first in its low half: the bytes of
+        // the halves in order, as the kernels read them.
+        let pairs: Vec<f32> = n
+            .into_inner()
+            .chunks(2)
+            .map(|pair| {
+                let high = pair.get(1).copied().unwrap_or(0);
+                f32::from_bits(u32::from(pair[0]) | u32::from(high) << 16)
+            })
+            .collect();
+        let mut halves = accel.gpu.floats(pairs.len().max(1))?;
+        halves.get_mut()[..pairs.len()].copy_from_slice(&pairs);
         Ok(Some(Graph {
             c: constants,
+            n: halves,
+            narrow,
             layers,
             output_res_query,
             output_norm,
@@ -451,10 +500,10 @@ impl<'a> Encoder<'a> {
     }
 
     /// Attention over depth: `queries` outputs of `n_embd`, one after
-    /// another. `blocks` are normalized already; `cur` is not.
+    /// another. `blocks` are normalized already; `cur` is not, and the
+    /// kernel normalizes it.
     fn mix(&mut self, blocks: &[u32], cur: u32, query: u32, queries: usize, keep: bool) -> u32 {
         let e = self.model.hp.n_embd;
-        let current = self.norm(cur, 1, e, false, MIX_EPS, NONE, NONE);
         let dst = if keep {
             self.keep(queries * e)
         } else {
@@ -474,16 +523,17 @@ impl<'a> Encoder<'a> {
             0,
             0,
             0,
+            words(MIX_EPS),
         ];
         assert!(
             blocks.len() < 8,
             "more residual blocks than the kernel holds"
         );
         // The reference's order: newest block first, the current state last.
-        for (place, block) in params[5..].iter_mut().zip(blocks.iter().rev()) {
+        for (place, block) in params[5..13].iter_mut().zip(blocks.iter().rev()) {
             *place = *block;
         }
-        params[5 + blocks.len()] = current;
+        params[5 + blocks.len()] = cur;
         let wide = Grid::Wide {
             groups: queries,
             threads: 256,
@@ -494,13 +544,35 @@ impl<'a> Encoder<'a> {
 
     /// `W x` with `W` among the constants, as plain floats.
     fn small(&mut self, weight: u32, rows: usize, cols: usize, x: u32) -> u32 {
+        self.constant(Format::F32, weight, rows, cols, x)
+    }
+
+    /// `W x` with a router or a gate: see [`Graph::narrow`].
+    fn gate(&mut self, weight: u32, rows: usize, cols: usize, x: u32) -> u32 {
+        self.constant(self.gates(), weight, rows, cols, x)
+    }
+
+    /// How the routers and the gates are kept.
+    fn gates(&self) -> Format {
+        if self.graph.narrow {
+            Format::Bf16
+        } else {
+            Format::F32
+        }
+    }
+
+    fn constant(&mut self, format: Format, weight: u32, rows: usize, cols: usize, x: u32) -> u32 {
         let y = self.alloc(rows);
-        let plain = self.plain(Format::F32);
+        let plain = self.plain(format);
         let graph = self.graph;
+        let (matrix, bytes) = match format {
+            Format::Bf16 => (&graph.n, 2),
+            _ => (&graph.c, 4),
+        };
         self.batch
             .products(
-                Format::F32,
-                (&graph.c, weight as usize * 4),
+                format,
+                (matrix, weight as usize * bytes),
                 rows,
                 cols,
                 1.0,
@@ -554,10 +626,34 @@ impl<'a> Encoder<'a> {
         let model = self.model;
         let hp = &model.hp;
         let (e, rank) = (hp.n_embd, hp.gate_rank);
-        let pair = self.alloc(2 * e);
-        self.norm_into(cur, pair, 1, e, false, MIX_EPS, NONE, NONE);
-        self.norm_into(message, pair + e as u32, 1, e, false, MIX_EPS, NONE, NONE);
-        let g = self.small(looped.down[which], rank, 2 * e, pair);
+        // One position alone has the kernel find both norms itself; the
+        // numbers are those of the three runs a batch takes, which read
+        // each row of DOWN once for all its positions. (`norm_into` adds
+        // up a row this wide as that kernel does.)
+        let graph = self.graph;
+        let narrow = u32::from(graph.narrow);
+        let g = if self.count > 1 || e < 512 || !e.is_multiple_of(8) {
+            let pair = self.alloc(2 * e);
+            self.norm_into(cur, pair, 1, e, false, MIX_EPS, NONE, NONE);
+            self.norm_into(message, pair + e as u32, 1, e, false, MIX_EPS, NONE, NONE);
+            self.gate(looped.down[which], rank, 2 * e, pair)
+        } else {
+            let g = self.alloc(rank);
+            let params = [
+                e as u32,
+                rank as u32,
+                cur,
+                message,
+                looped.down[which],
+                g,
+                words(MIX_EPS),
+                self.count as u32,
+                narrow,
+            ];
+            let halves = [Some(&graph.n), None];
+            self.once("control_down", halves, &params, Grid::Groups(rank));
+            g
+        };
         let dst = self.alloc(e);
         let params = [
             e as u32,
@@ -568,8 +664,9 @@ impl<'a> Encoder<'a> {
             looped.gain[which],
             looped.forget[which],
             dst,
+            narrow,
         ];
-        self.run("control", [None, None], &params, Grid::Threads(e));
+        self.run("control", [Some(&graph.n), None], &params, Grid::Threads(e));
         dst
     }
 
@@ -609,12 +706,15 @@ impl<'a> Encoder<'a> {
         ];
         let hist = self.hist;
         self.run("conv", [Some(hist), None], &params, Grid::Threads(channels));
-        self.once(
-            "conv_keep",
-            [Some(hist), None],
-            &params,
-            Grid::Threads(channels),
-        );
+        // One position alone moves its history on in `conv` itself.
+        if self.count > 1 {
+            self.once(
+                "conv_keep",
+                [Some(hist), None],
+                &params,
+                Grid::Threads(channels),
+            );
+        }
         dst
     }
 
@@ -623,24 +723,10 @@ impl<'a> Encoder<'a> {
         let model = self.model;
         let hp = &model.hp;
         let (e, n_ff, used) = (hp.n_embd, hp.n_ff_exp, self.used);
-        let logits = self.small(consts.router, hp.n_expert, e, x);
+        let logits = self.gate(consts.router, hp.n_expert, e, x);
         self.probe("ffn_moe_logits", slot as i32, logits, hp.n_expert);
         let ids = self.alloc(used);
         let weights = self.alloc(used);
-        let params = [
-            hp.n_expert as u32,
-            used as u32,
-            logits,
-            consts.probs_b,
-            ids,
-            weights,
-            words(hp.expert_scale),
-        ];
-        let wide = Grid::Wide {
-            groups: 1,
-            threads: hp.n_expert.next_multiple_of(32),
-        };
-        self.run("topk", [None, None], &params, wide);
         // The batch's work, grouped by expert: an expert enough positions
         // chose goes a tile at a time, the others a row at a time.
         let pairs = self.count * used;
@@ -653,6 +739,26 @@ impl<'a> Encoder<'a> {
         let rows = hp.n_expert.min(pairs);
         let tile_table = self.alloc(1 + 3 * tiles + pairs);
         let row_table = self.alloc(1 + 3 * rows + pairs);
+        // One position's experts are a job each, which `topk` can say
+        // itself; a batch's are grouped by `bucket`.
+        let alone = self.count == 1;
+        let params = [
+            hp.n_expert as u32,
+            used as u32,
+            logits,
+            consts.probs_b,
+            ids,
+            weights,
+            words(hp.expert_scale),
+            if alone { row_table } else { NONE },
+            rows as u32,
+            tile_table,
+        ];
+        let wide = Grid::Wide {
+            groups: 1,
+            threads: hp.n_expert.next_multiple_of(32),
+        };
+        self.run("topk", [None, None], &params, wide);
         let params = [
             hp.n_expert as u32,
             used as u32,
@@ -665,7 +771,9 @@ impl<'a> Encoder<'a> {
             row_table,
             rows as u32,
         ];
-        self.once("bucket", [None, None], &params, wide);
+        if !alone {
+            self.once("bucket", [None, None], &params, wide);
+        }
         let table = [(tile_table, tiles), (row_table, rows)];
 
         let gate_up = self.alloc(used * 2 * n_ff);

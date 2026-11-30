@@ -71,7 +71,8 @@ struct MatvecParams {
             return; \
         } \
         expert = table[1 + 3 * job]; \
-        turns = table[2 + 3 * job]; \
+        /* Never more than there are pairs, whatever the table says. */ \
+        turns = min(table[2 + 3 * job], p.batch * p.used); \
         entries = table[3 + 3 * job]; \
     } else if (job != 0) { \
         return; \
@@ -122,6 +123,27 @@ static __device__ __forceinline__ float half_bits(uint bits) {
 // An IEEE half stored at any byte offset, low byte first.
 static __device__ __forceinline__ float half_at(const uchar *p) {
     return half_bits((uint)p[0] | ((uint)p[1] << 8));
+}
+
+// The float whose top half is the 16 bits of a BF16 value.
+static __device__ __forceinline__ float widened(ushort bits) {
+    return __uint_as_float((uint)bits << 16);
+}
+
+// Four of them from any even byte offset: in one read where they lie on
+// a boundary of eight bytes.
+static __device__ __forceinline__ float4 widened4(const ushort *v) {
+    uint lo, hi;
+    if (((size_t)v & 7) == 0) {
+        const uint2 both = *(const uint2 *)v;
+        lo = both.x;
+        hi = both.y;
+    } else {
+        lo = (uint)v[0] | ((uint)v[1] << 16);
+        hi = (uint)v[2] | ((uint)v[3] << 16);
+    }
+    return make_float4(__uint_as_float(lo << 16), __uint_as_float(lo & 0xffff0000u),
+                       __uint_as_float(hi << 16), __uint_as_float(hi & 0xffff0000u));
 }
 
 // A little-endian 16-bit word at an even byte offset.
