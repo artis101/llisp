@@ -33,6 +33,8 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 32;
+/// How long an event stream waits before it sends a blank line.
+const KEEPALIVE: Duration = Duration::from_secs(10);
 
 /// What the server needs besides the ingress: the token, and where the
 /// read-only operator views find notes and media.
@@ -103,7 +105,12 @@ impl Server {
         stream.set_write_timeout(Some(TIMEOUT))?;
         let deadline = Instant::now() + TIMEOUT;
         let response = match read_request(&stream, deadline) {
-            Ok(request) => self.route(&request),
+            Ok(request) => {
+                if let Some(id) = self.wants_events(&request) {
+                    return self.events(stream, id, &request.query);
+                }
+                self.route(&request)
+            }
             Err(why) => Response::error(400, why),
         };
         let reason = match response.status {
@@ -152,6 +159,7 @@ impl Server {
             ["metrics"] if get => Ok(self.metrics()),
             ["messages"] if post => self.submit(request),
             ["messages", id] if get => Ok(self.message(id)),
+            ["messages", _, "events"] => Ok(Response::error(405, "wrong method for this route")),
             ["channels", name] if post => self.arrive(name, request),
             ["runs"] if get => self.runs(&request.query),
             ["runs", id] if get => self.run(id),
@@ -162,6 +170,69 @@ impl Server {
             _ => Ok(Response::error(404, "no such route")),
         };
         result.unwrap_or_else(|error| Response::error(503, &error.to_string()))
+    }
+
+    /// The message whose events an authorized request asks to follow.
+    fn wants_events(&self, request: &Request) -> Option<MessageId> {
+        let segments: Vec<&str> = request
+            .path
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect();
+        match segments.as_slice() {
+            ["messages", id, "events"] if request.method == "GET" && self.authorized(request) => {
+                parse_id(id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Follow a message's run: one JSON event per line, as they happen,
+    /// from the first (or from `?from=`) to the end. A blank line now and
+    /// then keeps the connection alive and finds out when the page left.
+    fn events(&self, mut stream: TcpStream, id: MessageId, query: &str) -> io::Result<()> {
+        let mut from = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("from="))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let Some((first, mut done)) = self.ingress.follow(id, from, Duration::ZERO) else {
+            let body = json!({ "error": "this message has no live record" }).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+            return stream.flush();
+        };
+        stream.set_nodelay(true)?;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+             Cache-Control: no-store\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut events = first;
+        loop {
+            let mut out = String::new();
+            for event in &events {
+                out.push_str(&event.to_string());
+                out.push('\n');
+            }
+            from += events.len();
+            if out.is_empty() {
+                out.push('\n');
+            }
+            stream.write_all(out.as_bytes())?;
+            stream.flush()?;
+            if done {
+                return Ok(());
+            }
+            match self.ingress.follow(id, from, KEEPALIVE) {
+                Some((more, ended)) => (events, done) = (more, ended),
+                None => return Ok(()),
+            }
+        }
     }
 
     fn authorized(&self, request: &Request) -> bool {

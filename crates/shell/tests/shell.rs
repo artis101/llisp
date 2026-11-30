@@ -390,3 +390,79 @@ fn an_answer_recorded_before_a_crash_is_not_run_again() {
     assert_eq!(shell.step().unwrap(), None);
     assert_eq!(shell.answer(id).unwrap().text.as_deref(), Some("Hello."));
 }
+
+#[test]
+fn a_question_about_two_things_is_answered_in_two_threads() {
+    let config = config("threads");
+    let engine = MockEngine::new([
+        Output::Calls(vec![
+            ToolCall {
+                capability: "notes.read".to_string(),
+                args: json!({ "last": 1 }),
+            },
+            ToolCall {
+                capability: "notes.read".to_string(),
+                args: json!({ "last": 2 }),
+            },
+        ]),
+        // Thread 1 reaches for what thread 2 looks at, and is refused.
+        call("notes.read", json!({ "last": 2 })),
+        Output::Text("The last note is empty.".to_string()),
+        Output::Text("The last two notes are empty.".to_string()),
+    ]);
+    let mut shell = Shell::load(config, Box::new(engine)).unwrap();
+    let prefix_only = shell.context().segments().len();
+    let id = shell
+        .ask("What are the last note and the last two?")
+        .unwrap();
+    shell.step().unwrap();
+
+    let answer = shell.answer(id).unwrap();
+    assert_eq!(answer.outcome, Outcome::Finished);
+    assert_eq!(answer.threads.len(), 2);
+    assert_eq!(answer.threads[0].title, "1");
+    assert_eq!(
+        answer.threads[1].text.as_deref(),
+        Some("The last two notes are empty.")
+    );
+    assert_eq!(
+        answer.text.as_deref(),
+        Some("1: The last note is empty.\n\n2: The last two notes are empty.")
+    );
+    // What stays is the question and the threads' answers together.
+    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+
+    // Each thread is on the record under its own number.
+    let run = shell.audit().run(&answer.run).unwrap();
+    let threads: Vec<u32> = run
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::Result { thread, .. } => Some(*thread),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(threads, [1, 1, 2]);
+    assert!(run.iter().any(|record| matches!(
+        &record.event,
+        Event::Result {
+            thread: 1,
+            status: Status::Refused,
+            ..
+        }
+    )));
+
+    // The page can follow it all: a fork, two threads, and the end.
+    let (events, done) = shell
+        .ingress()
+        .follow(id, 0, std::time::Duration::ZERO)
+        .unwrap();
+    assert!(done);
+    let kinds: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["kind"].as_str())
+        .collect();
+    assert_eq!(kinds.first(), Some(&"queued"));
+    assert!(kinds.contains(&"fork"));
+    assert_eq!(kinds.iter().filter(|kind| **kind == "thread").count(), 2);
+    assert_eq!(kinds.last(), Some(&"done"));
+}

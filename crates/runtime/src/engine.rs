@@ -16,10 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use llisp_core::{MediaHandle, ToolCall};
+use llisp_core::MediaHandle;
 use llisp_engine::{
     Description, Engine, EngineError, GenerateRequest, GrammarDecoding, ImageInput, ModelRef,
-    Output, PrefixCache, Result, Role, Segment, Turn,
+    Output, Piece, PrefixCache, Result, Role, Segment, Turn,
 };
 
 use crate::{
@@ -247,20 +247,9 @@ fn messages(context: &[Segment]) -> Result<(Vec<Message>, Vec<&MediaHandle>)> {
     Ok((out, media))
 }
 
-/// What the model's answer is. Output that opens with `{` is a call only
-/// if it is exactly one: a capability name and an object of arguments.
+/// What the model's answer is: text, or nothing but calls.
 fn output(content: &str) -> Output {
-    // Only the blanks the answer grammar itself keeps out of an answer's
-    // start: a wider trim would let an answer that the grammar took as
-    // text, for the other blank it opens with, be read as a call.
-    let text = content.trim_matches([' ', '\t', '\n', '\r']);
-    if !text.starts_with('{') {
-        return Output::Text(text.to_string());
-    }
-    match serde_json::from_str::<ToolCall>(text) {
-        Ok(call) if call.args.is_object() => Output::Call(call),
-        _ => Output::Text(text.to_string()),
-    }
+    Output::read(content)
 }
 
 impl Loaded {
@@ -662,10 +651,14 @@ impl Engine for EdgeRuntime {
     fn generate(
         &mut self,
         request: &GenerateRequest<'_>,
-        on_text: &mut dyn FnMut(&str),
+        on_piece: &mut dyn FnMut(Piece<'_>),
     ) -> Result<Turn> {
         let fast = self.fast;
+        let prefill = Instant::now();
         let (tokens_in, tokens_cached, starts_in) = self.prepare(request.context)?;
+        let prompt_ms = prefill.elapsed().as_millis() as u64;
+        on_piece(Piece::Prefilled);
+        let generating = Instant::now();
         let loaded = self.loaded()?;
         let budget = (CONTEXT_LEN - tokens_in).min(request.max_tokens);
         let mut generated: Vec<u32> = Vec::new();
@@ -703,8 +696,11 @@ impl Engine for EdgeRuntime {
                         vouched = false;
                     }
                 }
-                if let Delta::Content(text) = step.delta {
-                    on_text(&text);
+                on_piece(Piece::Token);
+                match step.delta {
+                    Delta::Content(text) => on_piece(Piece::Text(&text)),
+                    Delta::Reasoning(text) => on_piece(Piece::Thinking(&text)),
+                    Delta::None => {}
                 }
                 parser.region() != Region::Ended
             };
@@ -922,7 +918,7 @@ impl Engine for EdgeRuntime {
         }
         let mut output = output(&parsed.content);
         // A call is only taken from an answer the grammar vouches for.
-        if !vouched && matches!(output, Output::Call(_)) {
+        if !vouched && !output.calls().is_empty() {
             output = Output::Text(parsed.content.clone());
         }
         // A turn cut off in the middle of a call is a fragment of JSON,
@@ -940,6 +936,8 @@ impl Engine for EdgeRuntime {
             tokens_in,
             tokens_out,
             tokens_cached,
+            prompt_ms,
+            generate_ms: generating.elapsed().as_millis() as u64,
         })
     }
 

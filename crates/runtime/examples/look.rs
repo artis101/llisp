@@ -169,7 +169,7 @@ fn main() {
         let generation = started.elapsed().as_secs_f32();
         let answer = match turn.output {
             Output::Text(text) => text,
-            Output::Call(call) => serde_json::to_string(&call).unwrap_or_default(),
+            calls => serde_json::to_string(calls.calls()).unwrap_or_default(),
         };
         let line = json!({
             "name": name,

@@ -52,7 +52,15 @@ fn main() -> ExitCode {
 
 fn engine(config: &Config) -> Result<Box<dyn Engine>, Box<dyn Error>> {
     Ok(match &config.engine {
-        EngineConfig::Mock => Box::new(MockEngine::new([])),
+        // A script to replay, streamed word by word, to try the page
+        // without a model: a JSON list of outputs.
+        EngineConfig::Mock => match std::env::var_os("LLISP_MOCK_SCRIPT") {
+            Some(path) => {
+                let script: Vec<Output> = serde_json::from_str(&fs::read_to_string(path)?)?;
+                Box::new(MockEngine::new(script).with_drip(std::time::Duration::from_millis(60)))
+            }
+            None => Box::new(MockEngine::new([])),
+        },
         // The engine reads frames from the media store by handle.
         EngineConfig::Remote { base_url, .. } => {
             Box::new(RemoteEngine::new(base_url).with_media_dir(config.state_dir.join("media")))

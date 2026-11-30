@@ -15,7 +15,8 @@ use std::{
     fs,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::{Duration, Instant},
 };
 
 use llisp_audit::{AuditLog, Outcome};
@@ -31,6 +32,9 @@ use crate::{Error, config::Wake};
 
 const EVENT_LOG: &str = "events.jsonl";
 
+/// How many messages keep their live record in memory for the page.
+const LIVE_KEPT: usize = 64;
+
 /// What a message came to, fetched by its id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -38,6 +42,40 @@ pub struct Answer {
     #[serde(flatten)]
     pub outcome: Outcome,
     pub text: Option<String>,
+    /// When the model took the message apart, what each thread came to.
+    /// `text` then holds them all, one after another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadAnswer>,
+}
+
+/// One thread of a message the model took apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadAnswer {
+    pub title: String,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+    pub text: Option<String>,
+}
+
+/// One message's run as it happens: events for the page to follow.
+struct Live {
+    events: Vec<Value>,
+    done: bool,
+}
+
+/// The numbers of the latest turn, as llama.cpp prints them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TurnStats {
+    pub tokens_in: u32,
+    pub tokens_cached: u32,
+    pub tokens_out: u32,
+    /// Prompt evaluation, images included.
+    pub prompt_ms: u64,
+    pub generate_ms: u64,
+    /// From the turn's start to its first generated token.
+    pub first_token_ms: u64,
+    pub prompt_tokens_per_second: f64,
+    pub tokens_per_second: f64,
 }
 
 /// Where a submitted message is.
@@ -70,9 +108,17 @@ pub struct Vitals {
     pub context_tokens: u32,
     pub context_segments: usize,
     pub messages_handled: u64,
-    /// Generation speed of the latest turn.
+    /// Generation speed of the latest turn, or of the one running now.
     pub tokens_per_second: f64,
     pub last_error: Option<String>,
+    /// `idle`, `prefill` (reading the prompt) or `generating`.
+    pub phase: String,
+    /// Tokens generated so far in the turn running now.
+    pub live_tokens: u32,
+    /// The latest finished turn.
+    pub last_turn: Option<TurnStats>,
+    /// Tokens generated since the shell started.
+    pub tokens_generated: u64,
 }
 
 struct Answers {
@@ -93,6 +139,8 @@ struct Inner {
     queue: Mutex<Queue>,
     answers: Mutex<Answers>,
     vitals: Mutex<Vitals>,
+    live: Mutex<BTreeMap<MessageId, Live>>,
+    live_changed: Condvar,
     /// The event log, as ingress writes it and as wake rules read it.
     events: Area,
     events_seen: Area,
@@ -156,8 +204,11 @@ impl Ingress {
                 }),
                 vitals: Mutex::new(Vitals {
                     started_at: now(),
+                    phase: "idle".to_string(),
                     ..Vitals::default()
                 }),
+                live: Mutex::new(BTreeMap::new()),
+                live_changed: Condvar::new(),
                 events,
                 events_seen,
                 audit,
@@ -175,7 +226,9 @@ impl Ingress {
             attachments: Vec::new(),
             coalesce_key: None,
         };
-        Ok(self.queue().submit(draft, route.priority)?)
+        let id = self.queue().submit(draft, route.priority)?;
+        self.emit(id, json!({ "kind": "queued" }));
+        Ok(id)
     }
 
     /// Something arrived on a channel. The raw signal is written to the
@@ -212,7 +265,10 @@ impl Ingress {
             body: signal.body,
             attachments: signal.attachments,
         };
-        Ok(Some(queue.submit(draft, route.priority)?))
+        let id = queue.submit(draft, route.priority)?;
+        drop(queue);
+        self.emit(id, json!({ "kind": "queued" }));
+        Ok(Some(id))
     }
 
     /// Whether a channel of this name exists.
@@ -263,6 +319,66 @@ impl Ingress {
             vitals.model = description.model.clone();
             vitals.context_len = description.context_len;
         });
+    }
+
+    /// Add an event to a message's live record, which the page follows.
+    pub(crate) fn emit(&self, id: MessageId, event: Value) {
+        let mut live = lock(&self.inner.live);
+        live.entry(id)
+            .or_insert_with(|| Live {
+                events: Vec::new(),
+                done: false,
+            })
+            .events
+            .push(event);
+        // The oldest finished records go first.
+        while live.len() > LIVE_KEPT {
+            let Some(old) = live
+                .iter()
+                .find(|(_, record)| record.done)
+                .map(|(id, _)| *id)
+                .or_else(|| live.keys().next().copied())
+            else {
+                break;
+            };
+            live.remove(&old);
+        }
+        drop(live);
+        self.inner.live_changed.notify_all();
+    }
+
+    /// The live record ends: nothing more will be added to it.
+    pub(crate) fn close(&self, id: MessageId) {
+        if let Some(record) = lock(&self.inner.live).get_mut(&id) {
+            record.done = true;
+        }
+        self.inner.live_changed.notify_all();
+    }
+
+    /// A message's events from `from` on, waiting up to `wait` for one
+    /// when there is none yet. `None` when the message has no live record,
+    /// which is the case for one answered before the shell last started.
+    /// The flag says the record has ended.
+    pub fn follow(&self, id: MessageId, from: usize, wait: Duration) -> Option<(Vec<Value>, bool)> {
+        let deadline = Instant::now() + wait;
+        let mut live = lock(&self.inner.live);
+        loop {
+            let record = live.get(&id)?;
+            if record.events.len() > from || record.done {
+                let events = record.events.get(from..).unwrap_or_default().to_vec();
+                return Some((events, record.done));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Some((Vec::new(), false));
+            }
+            live = self
+                .inner
+                .live_changed
+                .wait_timeout(live, left)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
     }
 
     /// Record a message's answer, durably when the shell has a state file.

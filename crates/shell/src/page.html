@@ -8,107 +8,195 @@
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #f6f5f1; --panel: #ffffff; --ink: #1c1b18; --quiet: #6b6860;
-    --line: #e2dfd6; --accent: #1f6f5c; --warn: #a4521b; --bad: #a12b2b;
-    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    --bg: #ffffff; --soft: #f5f5f7; --ink: #1d1d1f; --quiet: #86868b; --hair: rgba(0,0,0,.08);
+    --pop: #ff2d87;
+    --t1: #ffe14d; --t2: #ff8fc4; --t3: #5ccfff; --t4: #ff9a4d;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Helvetica Neue", sans-serif;
+    --mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #14140f; --panel: #1d1d17; --ink: #ecebe4; --quiet: #9a978c;
-            --line: #2f2e26; --accent: #6fcdb4; --warn: #e0a06a; --bad: #ef8a8a; }
+    :root { --bg: #000; --soft: #1c1c1e; --ink: #f5f5f7; --quiet: #8e8e93; --hair: rgba(255,255,255,.1); }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-         font: 15px/1.5 -apple-system, "Helvetica Neue", sans-serif; }
-  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
-           padding: 20px 24px 12px; }
-  h1 { font: 600 20px/1 var(--mono); margin: 0; letter-spacing: -0.02em; }
-  h2 { font-size: 12px; font-weight: 600; text-transform: uppercase;
-       letter-spacing: 0.06em; color: var(--quiet); margin: 0 0 10px; }
-  #vitals { color: var(--quiet); font-size: 13px; }
-  #vitals b { color: var(--ink); font-weight: 600; }
-  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
-         background: var(--quiet); margin-right: 6px; }
-  .dot.ok { background: var(--accent); } .dot.bad { background: var(--bad); }
-  main { display: grid; gap: 16px; padding: 8px 24px 32px;
-         grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); align-items: start; }
-  @media (max-width: 860px) { main { grid-template-columns: minmax(0, 1fr); } }
-  section { background: var(--panel); border: 1px solid var(--line);
-            border-radius: 10px; padding: 16px; min-width: 0; }
-  #chat { display: flex; flex-direction: column; gap: 10px; max-height: 46vh;
-          overflow-y: auto; margin-bottom: 12px; }
-  .msg { padding: 9px 12px; border-radius: 9px; white-space: pre-wrap;
-         overflow-wrap: anywhere; max-width: 92%; }
-  .me { align-self: flex-end; background: var(--accent); color: var(--bg); }
-  .it { align-self: flex-start; border: 1px solid var(--line); }
-  .it.wait { color: var(--quiet); }
-  form { display: flex; gap: 8px; }
-  input, button { font: inherit; border-radius: 8px; border: 1px solid var(--line);
-                  padding: 9px 12px; background: var(--bg); color: var(--ink); }
-  input { flex: 1; min-width: 0; }
-  button { background: var(--accent); color: var(--bg); border-color: transparent;
-           cursor: pointer; font-weight: 600; }
-  button:disabled { opacity: 0.5; cursor: default; }
-  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  #notes { font: 13px/1.55 var(--mono); max-height: 46vh; overflow-y: auto; }
-  #notes div { padding: 3px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-  #notes time { color: var(--quiet); }
-  #runs { display: flex; flex-direction: column; gap: 10px; }
-  .run { border-top: 1px solid var(--line); padding-top: 10px; display: grid;
-         grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
-  .run:first-child { border-top: 0; padding-top: 0; }
-  .run .what { overflow-wrap: anywhere; }
-  .run .meta { color: var(--quiet); font-size: 12.5px; font-family: var(--mono); }
-  .run .steps { grid-column: 1 / -1; font: 12.5px/1.5 var(--mono); color: var(--quiet);
-                overflow-wrap: anywhere; }
-  .steps .refused, .steps .invalid, .steps .failed, .steps .unavailable { color: var(--warn); }
-  .run img { grid-column: 1 / -1; max-width: 100%; max-height: 240px; border-radius: 6px;
-             border: 1px solid var(--line); }
-  .tag { font: 11.5px var(--mono); padding: 1px 7px; border-radius: 99px;
-         border: 1px solid var(--line); color: var(--quiet); white-space: nowrap; }
-  .tag.finished { color: var(--accent); border-color: var(--accent); }
-  .tag.other { color: var(--warn); border-color: var(--warn); }
-  .empty { color: var(--quiet); }
-  #gate { max-width: 420px; margin: 18vh auto; }
-  #gate p { color: var(--quiet); }
-  .wide { grid-column: 1 / -1; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
+  ::selection { background: color-mix(in srgb, var(--pop) 30%, transparent); }
+  button, input { font: inherit; color: inherit; }
+  [hidden] { display: none !important; }
+  :focus-visible { outline: 2px solid var(--pop); outline-offset: 2px; border-radius: 6px; }
+  .col { max-width: 720px; margin: 0 auto; padding: 0 24px; }
+
+  /* header */
+  header { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 82%, transparent);
+           backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); }
+  .bar { display: flex; align-items: center; gap: 12px; height: 60px; }
+  .word { font-weight: 700; font-size: 19px; letter-spacing: -.02em; }
+  .word i { font-style: normal; color: var(--pop); }
+  .ghost { background: none; border: 0; padding: 6px 10px; border-radius: 99px; color: var(--quiet); font-size: 14px; cursor: pointer; }
+  .ghost:hover, .ghost[aria-expanded="true"] { color: var(--ink); background: var(--soft); }
+  .pill { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; background: var(--soft); border: 0;
+          border-radius: 99px; padding: 6px 14px 6px 12px; cursor: pointer; font-size: 14px; }
+  .pill b { font-weight: 600; font-variant-numeric: tabular-nums; min-width: 2.4em; text-align: right; }
+  .pill span { color: var(--quiet); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--quiet); flex: none; }
+  .dot.idle { background: #34c759; }
+  .dot.prefill { background: var(--t4); animation: pulse 1s ease-in-out infinite; }
+  .dot.generating { background: var(--pop); animation: pulse .7s ease-in-out infinite; }
+  .dot.down { background: #ff3b30; }
+  @keyframes pulse { 50% { transform: scale(.55); opacity: .6; } }
+
+  .panel { border-top: 1px solid var(--hair); padding: 18px 0 20px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px 20px; }
+  .stats div { display: flex; flex-direction: column; }
+  .stats span { font-size: 12px; color: var(--quiet); }
+  .stats b { font-size: 20px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .stats small { font-size: 12px; color: var(--quiet); font-weight: 400; margin-left: 2px; }
+  .gauge { grid-column: 1 / -1; }
+  .gauge i { display: block; height: 4px; border-radius: 4px; background: var(--soft); overflow: hidden; margin-top: 6px; }
+  .gauge i u { display: block; height: 100%; width: 0; background: var(--ink); transition: width .4s; }
+  .lines { font-size: 14px; color: var(--quiet); }
+  .lines div { padding: 6px 0; border-bottom: 1px solid var(--hair); overflow-wrap: anywhere; }
+  .lines time { color: var(--ink); margin-right: 10px; font-variant-numeric: tabular-nums; }
+  .lines .bad { color: var(--pop); }
+  .panel h3 { font-size: 13px; font-weight: 600; margin: 0 0 6px; }
+
+  /* conversation */
+  main { padding: 32px 0 160px; }
+  .hello { padding: 14vh 0 0; }
+  .hello h1 { font-size: clamp(36px, 6vw, 52px); line-height: 1.05; letter-spacing: -.035em; font-weight: 700; margin: 0 0 14px; }
+  .hello h1 i { font-style: normal; color: var(--pop); }
+  .hello p { color: var(--quiet); font-size: 17px; max-width: 520px; margin: 0 0 28px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { background: var(--soft); border: 0; border-radius: 99px; padding: 8px 16px; font-size: 14px; cursor: pointer; transition: transform .15s; }
+  .chip:hover { transform: translateY(-1px); }
+
+  .exchange { margin: 0 0 40px; }
+  .q { margin-left: auto; width: fit-content; max-width: 85%; background: var(--soft); padding: 10px 16px; border-radius: 20px;
+       margin-bottom: 18px; overflow-wrap: anywhere; }
+  .state { color: var(--quiet); font-size: 14px; display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  .spin { width: 8px; height: 8px; border-radius: 50%; background: var(--pop); animation: pulse .8s ease-in-out infinite; flex: none; }
+
+  .turn { margin: 2px 0 10px; }
+  .think > summary { list-style: none; cursor: pointer; color: var(--quiet); font-size: 14px; width: fit-content; user-select: none; }
+  .think > summary::-webkit-details-marker { display: none; }
+  .think > summary::after { content: " ›"; display: inline-block; transition: transform .2s; }
+  .think[open] > summary::after { transform: rotate(90deg); }
+  .think.live > summary .what { background: linear-gradient(90deg, var(--quiet) 30%, var(--ink) 50%, var(--quiet) 70%);
+      background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shine 1.8s linear infinite; }
+  @keyframes shine { from { background-position: 100% 0; } to { background-position: -200% 0; } }
+  .think .thought { margin: 8px 0 4px; padding-left: 14px; border-left: 2px solid var(--hair); color: var(--quiet);
+                    font-size: 14px; white-space: pre-wrap; max-height: 240px; overflow-y: auto; }
+  .answer { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 17px; line-height: 1.6; }
+  .answer.live::after { content: ""; display: inline-block; width: 8px; height: 8px; margin-left: 6px; border-radius: 50%;
+                        background: var(--pop); animation: pulse .7s ease-in-out infinite; vertical-align: middle; }
+  .meta { font-size: 12px; color: var(--quiet); margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .meta span + span::before { content: " · "; }
+  .meta b { font-weight: 500; }
+
+  .call { margin: 10px 0 14px; }
+  .form { display: flex; gap: 12px; align-items: baseline; cursor: pointer; font: 13px/1.5 var(--mono); color: var(--quiet); }
+  .sexp { overflow-wrap: anywhere; }
+  .sexp .fn { color: var(--ink); font-weight: 600; } .sexp .str { color: var(--pop); } .sexp .num { color: var(--ink); }
+  .status { margin-left: auto; flex: none; font: 12px var(--sans); display: flex; gap: 8px; align-items: center; }
+  .status .spin { width: 6px; height: 6px; }
+  .tag { color: var(--pop); font-weight: 500; }
+  .result { display: none; margin-top: 6px; font: 12px/1.5 var(--mono); color: var(--quiet); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .call.open .result { display: block; }
+  .frames { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .frames img { width: 100%; max-width: 420px; border-radius: 14px; display: block; cursor: zoom-in; background: var(--soft);
+                aspect-ratio: 4 / 3; object-fit: cover; }
+
+  .fork { font-size: 13px; color: var(--quiet); margin: 6px 0 12px; }
+  .threads { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .thread { min-width: 0; border-radius: 18px; padding: 14px 16px 16px; background: var(--soft); position: relative; transition: opacity .2s; }
+  .thread::before { content: ""; position: absolute; inset: 0 auto auto 16px; width: 28px; height: 4px; border-radius: 0 0 4px 4px; background: var(--c); }
+  .thread:nth-child(4n+1) { --c: var(--t1); } .thread:nth-child(4n+2) { --c: var(--t2); }
+  .thread:nth-child(4n+3) { --c: var(--t3); } .thread:nth-child(4n+4) { --c: var(--t4); }
+  .thread.waiting { opacity: .45; }
+  .thread .head { display: flex; align-items: baseline; gap: 8px; margin: 4px 0 6px; }
+  .thread .head span:first-child { display: none; }
+  .thread .head b { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+  .thread .head .tag { margin-left: auto; color: var(--quiet); font-size: 12px; font-weight: 400; }
+  .thread .frames img { max-width: 100%; border-radius: 12px; }
+  .thread .answer { font-size: 15px; }
+  .note { color: var(--quiet); font-size: 14px; }
+
+  /* composer */
+  #ask { position: fixed; left: 0; right: 0; bottom: 0; padding: 24px 0 24px;
+         background: linear-gradient(to bottom, transparent, var(--bg) 40%); }
+  .box { display: flex; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--hair); border-radius: 26px;
+         padding: 6px 6px 6px 20px; box-shadow: 0 10px 30px -10px rgba(0,0,0,.18), 0 1px 2px rgba(0,0,0,.04); transition: box-shadow .2s; }
+  .box:focus-within { box-shadow: 0 12px 34px -10px rgba(0,0,0,.25), 0 0 0 3px color-mix(in srgb, var(--pop) 18%, transparent); }
+  #question { flex: 1; min-width: 0; border: 0; outline: 0; background: none; font-size: 16px; padding: 8px 0; }
+  #question::placeholder { color: var(--quiet); }
+  #send { width: 36px; height: 36px; border-radius: 50%; border: 0; background: var(--ink); color: var(--bg); cursor: pointer;
+          font-size: 17px; display: grid; place-items: center; flex: none; transition: background .15s; }
+  #send:hover { background: var(--pop); }
+  #send:disabled { opacity: .3; }
+
+  #gate { min-height: 100vh; display: grid; place-items: center; }
+  #gate section { width: min(380px, 88vw); text-align: center; }
+  #gate .word { font-size: 40px; display: block; margin-bottom: 8px; }
+  #gate p { color: var(--quiet); margin: 0 0 24px; }
+  #gate .box { padding-left: 18px; }
+  #gate input { flex: 1; border: 0; outline: 0; background: none; padding: 8px 0; }
+  #gate-error { color: var(--pop) !important; margin-top: 14px !important; }
+  dialog { border: 0; padding: 0; background: none; max-width: 94vw; }
+  dialog::backdrop { background: rgba(0,0,0,.8); backdrop-filter: blur(8px); }
+  dialog img { display: block; max-width: 94vw; max-height: 90vh; border-radius: 16px; }
+  @media (max-width: 640px) { .stats { grid-template-columns: repeat(2, 1fr); } .pill span.u { display: none; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
 <div id="gate" hidden>
   <section>
-    <h1>llisp</h1>
-    <p>This device answers to its owner. Enter the device token.</p>
-    <form id="gate-form"><input id="token" type="password" autocomplete="off" aria-label="Device token" required><button>Open</button></form>
+    <span class="word">LL<i>(</i>isp<i>)</i></span>
+    <p>This machine answers to its owner.</p>
+    <form id="gate-form" class="box"><input id="token" type="password" autocomplete="off" aria-label="Device token" placeholder="Device token" required><button id="open" style="width:36px;height:36px;border-radius:50%;border:0;background:var(--ink);color:var(--bg);cursor:pointer" aria-label="Open">→</button></form>
     <p id="gate-error" role="alert"></p>
   </section>
 </div>
 
 <div id="app" hidden>
   <header>
-    <h1>llisp</h1>
-    <div id="vitals" aria-live="polite"><span class="dot"></span>connecting</div>
+    <div class="col">
+      <div class="bar">
+        <span class="word">LL<i>(</i>isp<i>)</i></span>
+        <button class="ghost" id="side-toggle" type="button" aria-expanded="false">Notes</button>
+        <button class="pill" id="stats-toggle" type="button" aria-expanded="false" aria-live="polite"><i class="dot" id="led"></i><b id="m-tps">—</b><span class="u">tok/s</span></button>
+      </div>
+      <div class="panel" id="stats-panel" hidden>
+        <div class="stats">
+          <div><span>Generation</span><b id="m-tg">—</b></div>
+          <div><span>Prompt</span><b id="m-pp">—</b></div>
+          <div><span>First token</span><b id="m-ttft">—</b></div>
+          <div><span>Cache hit</span><b id="m-cache">—</b></div>
+          <div><span>Last turn</span><b id="m-io">—</b></div>
+          <div><span>Queue</span><b id="m-queue">—</b></div>
+          <div><span>Generated</span><b id="m-total">—</b></div>
+          <div><span>Model</span><b id="m-model" style="font-size:14px;font-weight:500;padding-top:5px">—</b></div>
+          <div class="gauge"><span>Context <span id="m-ctx-text"></span></span><i><u id="m-ctx"></u></i></div>
+        </div>
+        <div class="note" id="m-error" hidden></div>
+      </div>
+      <div class="panel" id="side" hidden>
+        <h3>Notes</h3><div class="lines" id="notes"><div>No notes yet.</div></div>
+        <h3 style="margin-top:18px">Runs</h3><div class="lines" id="runs"><div>Nothing has run yet.</div></div>
+      </div>
+    </div>
   </header>
-  <main>
-    <section>
-      <h2>Ask</h2>
-      <div id="chat" aria-live="polite"><div class="empty">Ask it something. It decides what to look at.</div></div>
-      <form id="ask"><input id="question" autocomplete="off" aria-label="Your question" placeholder="What happened overnight?" required><button>Send</button></form>
-    </section>
-    <section>
-      <h2>Notes</h2>
-      <div id="notes"><div class="empty">No notes yet.</div></div>
-    </section>
-    <section class="wide">
-      <h2>Recent runs</h2>
-      <div id="runs"><div class="empty">Nothing has run yet.</div></div>
-    </section>
-  </main>
+  <main class="col" id="log" aria-live="polite"></main>
+  <form id="ask"><div class="col"><div class="box"><input id="question" autocomplete="off" aria-label="Ask" placeholder="Ask anything" required><button id="send" aria-label="Send">↑</button></div></div></form>
 </div>
 
+<dialog id="lightbox"><img alt=""></dialog>
+
 <script>
+"use strict";
 const $ = (id) => document.getElementById(id);
 let token = localStorage.getItem("llisp-token") || "";
 const images = new Map();
+const HISTORY = "llisp-history";
 
 async function api(path, options = {}) {
   const response = await fetch(path, { ...options,
@@ -122,52 +210,331 @@ function showGate(message) {
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (text !== undefined && text !== null) node.textContent = text;
   return node;
 }
-function ago(seconds) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
-  if (s < 90) return s + " s ago";
-  if (s < 5400) return Math.round(s / 60) + " min ago";
-  return Math.round(s / 3600) + " h ago";
+const fmt = {
+  rate: (n) => n ? (n >= 100 ? n.toFixed(0) : n.toFixed(1)) : "—",
+  ms: (ms) => ms >= 1000 ? (ms / 1000).toFixed(ms >= 10000 ? 0 : 1) + " s" : Math.round(ms) + " ms",
+  count: (n) => n >= 10000 ? (n / 1000).toFixed(1) + "k" : String(n),
+  ago(seconds) {
+    const s = Math.max(0, Math.floor(Date.now() / 1000 - seconds));
+    if (s < 60) return s + "s ago"; if (s < 3600) return Math.round(s / 60) + "m ago";
+    if (s < 86400) return Math.round(s / 3600) + "h ago"; return Math.round(s / 86400) + "d ago";
+  },
+  span(s) { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? h + "h " + m + "m" : m + "m"; },
+};
+const outcomeText = (o) => o && o.outcome ? o.outcome.replace("_", " ") + (o.limit ? ": " + o.limit : "") + (o.why ? ": " + o.why : "") : "";
+
+/* --- frames --- */
+async function frameUrl(id) {
+  if (!images.has(id)) images.set(id, api("/media/" + id).then((r) => { if (!r.ok) throw new Error("gone"); return r.blob(); }).then((b) => URL.createObjectURL(b)));
+  return images.get(id);
+}
+function frame(id, alt) {
+  const image = el("img"); image.alt = alt; image.loading = "lazy";
+  frameUrl(id).then((url) => { image.src = url; }).catch(() => image.remove());
+  image.addEventListener("click", () => { const box = $("lightbox"); box.querySelector("img").src = image.src; box.showModal(); });
+  return image;
+}
+$("lightbox").addEventListener("click", () => $("lightbox").close());
+
+/* --- a call, written as the form it is --- */
+function sexp(capability, args) {
+  const out = el("span", "sexp");
+  const add = (cls, text) => out.append(el("span", cls, text));
+  const value = (v) => {
+    if (typeof v === "string") add("str", JSON.stringify(v));
+    else if (typeof v === "number") add("num", String(v));
+    else if (v === null || typeof v === "boolean") add("kw", v === null ? "nil" : v ? "t" : "nil");
+    else if (Array.isArray(v)) { add("p", "'("); v.forEach((x, i) => { if (i) out.append(" "); value(x); }); add("p", ")"); }
+    else { add("p", "("); Object.entries(v).forEach(([k, x], i) => { if (i) out.append(" "); add("kw", ":" + k); out.append(" "); value(x); }); add("p", ")"); }
+  };
+  add("p", "("); add("fn", capability);
+  for (const [key, v] of Object.entries(args || {})) { out.append(" "); add("kw", ":" + key); out.append(" "); value(v); }
+  add("p", ")");
+  return out;
 }
 
-async function refreshVitals() {
-  try {
-    const m = await (await api("/metrics")).json();
-    const used = m.context_len ? Math.round(100 * m.context_tokens / m.context_len) : 0;
-    $("vitals").replaceChildren(
-      el("span", "dot " + (m.ready ? "ok" : "bad")),
-      document.createTextNode((m.ready ? "ready" : "warming up") + " · "),
-      el("b", "", m.model || "no model"), document.createTextNode(" on " + (m.engine || "?") + " · "),
-      el("b", "", m.tokens_per_second ? m.tokens_per_second.toFixed(1) + " tok/s" : "idle"),
-      document.createTextNode(" · queue " + m.queue_depth + " · context " + used + "% · "
-        + m.messages_handled + " handled"
-        + (m.last_error ? " · last error: " + m.last_error : "")));
-  } catch (error) {
-    if (error.message !== "unauthorized")
-      $("vitals").replaceChildren(el("span", "dot bad"), document.createTextNode("not reachable"));
+/* --- one exchange: a question and the run that answers it --- */
+class Exchange {
+  constructor(id, question, at) {
+    this.id = id; this.from = 0; this.done = false;
+    this.root = el("div", "exchange live");
+    const q = el("div", "q", question);
+    if (at) q.title = new Date(at).toLocaleString();
+    this.body = el("div", "body");
+    this.state = el("div", "state"); this.state.append(el("span", "spin"), el("span", "", "queued"));
+    this.body.append(this.state);
+    this.root.append(q, this.body);
+    this.reset();
+  }
+  reset() {
+    this.body.replaceChildren(this.state);
+    this.threads = new Map([[0, { box: this.body, turn: null }]]);
+    this.calls = new Map();
+  }
+  status(text, spinning) {
+    this.state.replaceChildren(...(spinning ? [el("span", "spin")] : []), el("span", "", text));
+    this.state.hidden = !text;
+  }
+  thread(n) { return this.threads.get(n) || this.threads.get(0); }
+  turnOf(n) {
+    const t = this.thread(n);
+    if (!t.turn) this.newTurn(n);
+    return t.turn;
+  }
+  newTurn(n) {
+    const t = this.thread(n);
+    const node = el("div", "turn");
+    const think = el("details", "think"); think.hidden = true;
+    const summary = el("summary"); const label = el("span", "what", "Thinking");
+    summary.append(label); const thought = el("div", "thought");
+    think.append(summary, thought);
+    const answer = el("div", "answer"); answer.hidden = true;
+    const meta = el("div", "meta"); meta.hidden = true;
+    node.append(think, answer, meta);
+    t.box.append(node);
+    t.turn = { node, think, label, thought, answer, meta, thinkingSince: 0 };
+    return t.turn;
+  }
+  apply(e) {
+    const n = e.thread || 0;
+    switch (e.kind) {
+      case "queued": this.status("queued", true); break;
+      case "start": this.status("reading the prompt", true); break;
+      case "restart": this.reset(); this.status("trying again: " + (e.why || ""), true); break;
+      case "turn": { this.newTurn(n); if (!n) this.status("reading the prompt", true); break; }
+      case "prefilled": { if (!n) this.status("", false); const t = this.turnOf(n); t.prefill = e.ms; break; }
+      case "thinking": {
+        const t = this.turnOf(n);
+        if (t.think.hidden) { t.think.hidden = false; t.think.classList.add("live"); t.thinkingSince = performance.now(); t.think.open = true; }
+        t.thought.textContent += e.text; t.thought.scrollTop = t.thought.scrollHeight; this.stopThinking(t, false); break;
+      }
+      case "text": {
+        const t = this.turnOf(n); this.stopThinking(t, true);
+        t.answer.hidden = false; t.answer.classList.add("live"); t.answer.textContent += e.text; break;
+      }
+      case "stats": { const t = this.turnOf(n); t.meta.hidden = false; t.meta.replaceChildren(el("span", "", fmt.rate(e.tokens_per_second) + " tok/s"), el("span", "", e.tokens + " tokens")); break; }
+      case "turn_end": {
+        const t = this.turnOf(n); this.stopThinking(t, true); t.answer.classList.remove("live");
+        const s = e.stats; t.meta.hidden = false;
+        const part = (label, value) => { const s = el("span"); s.append(label + " ", el("b", "", value)); return s; };
+        t.meta.replaceChildren(
+          part("", fmt.rate(s.tokens_per_second) + " tok/s"),
+          part("prompt", fmt.rate(s.prompt_tokens_per_second) + " tok/s"),
+          part("", fmt.count(s.tokens_in) + " in" + (s.tokens_cached ? ", " + fmt.count(s.tokens_cached) + " cached" : "")),
+          part("", s.tokens_out + " out"),
+          part("first token", fmt.ms(s.first_token_ms)));
+        if (t.think.hidden && t.answer.hidden) t.meta.style.marginTop = "0";
+        break;
+      }
+      case "call": {
+        const t = this.thread(n); const turn = t.turn;
+        if (turn) { this.stopThinking(turn, true); turn.answer.hidden = true; }
+        const box = el("div", "call");
+        const form = el("div", "form"); form.append(sexp(e.capability, e.args));
+        const status = el("span", "status"); status.append(el("span", "spin"));
+        form.append(status);
+        const result = el("div", "result"); const frames = el("div", "frames");
+        box.append(form, frames, result);
+        form.addEventListener("click", () => box.classList.toggle("open"));
+        t.box.append(box);
+        t.turn = null;
+        if (!this.calls.has(n)) this.calls.set(n, []);
+        this.calls.get(n).push({ status, result, frames, capability: e.capability });
+        if (!n) this.status("", false);
+        break;
+      }
+      case "result": {
+        const c = (this.calls.get(n) || []).shift(); if (!c) break;
+        const ok = e.status === "ok";
+        c.status.replaceChildren(el("span", "", fmt.ms(e.ms)), ...(ok ? [] : [el("span", "tag", e.status)]));
+        c.result.textContent = e.text || "";
+        for (const id of e.media || []) c.frames.append(frame(id, "Frame from " + c.capability));
+        break;
+      }
+      case "fork": {
+        const head = el("div", "fork", e.threads.length + " threads, one per subject");
+        const grid = el("div", "threads");
+        for (const th of e.threads) {
+          const card = el("div", "thread waiting");
+          const h = el("div", "head"); h.append(el("span", "", String(th.thread)), el("b", "", th.title));
+          const tag = el("span", "tag", "waiting"); h.append(tag);
+          card.append(h); grid.append(card);
+          this.threads.set(th.thread, { box: card, turn: null, card, tag });
+        }
+        this.body.append(head, grid); this.status("", false);
+        break;
+      }
+      case "thread": { const t = this.threads.get(n); if (t && t.card) { t.card.classList.remove("waiting"); t.card.classList.add("active"); t.tag.textContent = "working"; } break; }
+      case "thread_end": {
+        const t = this.threads.get(n); if (!t || !t.card) break;
+        t.card.classList.remove("active");
+        const ok = e.outcome && e.outcome.outcome === "finished";
+        t.tag.textContent = ok ? "" : outcomeText(e.outcome);
+        break;
+      }
+      case "answer": {
+        const t = this.turnOf(n); this.stopThinking(t, true);
+        t.answer.hidden = false; t.answer.classList.remove("live"); t.answer.textContent = e.text; break;
+      }
+      case "done": {
+        this.finish();
+        if (e.outcome && e.outcome.outcome !== "finished" && !e.text) {
+          this.body.append(el("div", "note", "no answer: " + outcomeText(e.outcome)));
+        }
+        break;
+      }
+    }
+  }
+  stopThinking(t, ended) {
+    if (!t || t.think.hidden || !t.think.classList.contains("live")) return;
+    const seconds = (performance.now() - t.thinkingSince) / 1000;
+    if (ended) {
+      t.think.classList.remove("live"); t.think.open = false;
+      t.label.textContent = "Thought for " + (seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)) + "s";
+    } else t.label.textContent = "Thinking";
+  }
+  finish() {
+    this.done = true; this.root.classList.remove("live"); this.status("", false);
+    this.root.querySelectorAll(".answer.live").forEach((n) => n.classList.remove("live"));
+    for (const t of this.threads.values()) if (t.turn) this.stopThinking(t.turn, true);
+  }
+  /* The run, from the shell's own record of it. */
+  async follow() {
+    for (let tries = 0; !this.done && tries < 200; tries++) {
+      let response;
+      try { response = await api("/messages/" + this.id + "/events?from=" + this.from); }
+      catch (error) { if (error.message === "unauthorized") return; await sleep(1500); continue; }
+      if (response.status === 404) return this.fallback();
+      if (!response.ok || !response.body) { await sleep(1500); continue; }
+      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let cut;
+          while ((cut = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, cut).trim(); buffer = buffer.slice(cut + 1);
+            if (!line) continue;
+            this.from++;
+            try { this.apply(JSON.parse(line)); } catch (error) { console.warn(error); }
+            stick();
+          }
+        }
+      } catch (error) { await sleep(800); }
+    }
+    refreshSide();
+  }
+  /* Answered before the shell last started: only the answer is left. */
+  async fallback() {
+    for (;;) {
+      const message = await (await api("/messages/" + this.id)).json();
+      if (message.status === "queued") { this.status("queued", true); await sleep(1500); continue; }
+      if (message.error) { this.status("this message is gone", false); this.finish(); return; }
+      this.reset();
+      if (message.threads && message.threads.length) {
+        this.apply({ kind: "fork", threads: message.threads.map((t, i) => ({ thread: i + 1, title: t.title })) });
+        message.threads.forEach((t, i) => {
+          if (t.text) this.apply({ kind: "answer", thread: i + 1, text: t.text });
+          this.apply({ kind: "thread_end", thread: i + 1, outcome: t });
+        });
+      } else if (message.text) this.apply({ kind: "answer", thread: 0, text: message.text });
+      this.apply({ kind: "done", outcome: message, text: message.text });
+      return;
+    }
   }
 }
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+function stick() { if (document.body.scrollHeight - scrollY - innerHeight < 300) scrollTo(0, document.body.scrollHeight); }
+
+/* --- history --- */
+const history = () => { try { return JSON.parse(localStorage.getItem(HISTORY)) || []; } catch { return []; } };
+function remember(entry) { const list = history().concat(entry).slice(-30); localStorage.setItem(HISTORY, JSON.stringify(list)); }
+
+function hello() {
+  const box = el("div", "hello");
+  const h = el("h1"); h.append("What would you", el("br"), "like to ", el("i", "", "know?")); box.append(h);
+  box.append(el("p", "", "LLisp looks through your cameras, keeps notes and answers. Ask about several things at once and each gets a thread of its own."));
+  const chips = el("div", "chips");
+  for (const text of ["What's happening in the cabin and outside?", "Who is in the living room?", "What happened overnight?"]) {
+    const chip = el("button", "chip", text); chip.type = "button";
+    chip.addEventListener("click", () => { $("question").value = text; $("ask").requestSubmit(); });
+    chips.append(chip);
+  }
+  box.append(chips); return box;
+}
+
+$("ask").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("question").value.trim();
+  if (!text) return;
+  $("question").value = ""; $("send").disabled = true;
+  $("log").querySelector(".hello")?.remove();
+  try {
+    const response = await api("/messages", { method: "POST", body: JSON.stringify({ text }) });
+    const reply = await response.json();
+    if (!reply.id) throw new Error(reply.error || "no id came back");
+    const at = Date.now(); remember({ id: reply.id, text, at });
+    const exchange = new Exchange(reply.id, text, at);
+    $("log").append(exchange.root); scrollTo(0, document.body.scrollHeight);
+    exchange.follow();
+  } catch (error) {
+    const failed = el("div", "exchange"); failed.append(el("div", "q", text), el("div", "note", "That did not go through: " + error.message));
+    $("log").append(failed);
+  } finally { $("send").disabled = false; $("question").focus(); }
+});
+
+/* --- the machine's vitals --- */
+let polling = false;
+async function refreshVitals() {
+  if (polling) return; polling = true;
+  try {
+    const m = await (await api("/metrics")).json();
+    const phase = m.ready ? (m.phase || "idle") : "down";
+    $("led").className = "dot " + phase;
+    const last = m.last_turn || {};
+    const busy = phase === "generating";
+    const rate = busy ? m.tokens_per_second : (last.tokens_per_second || 0);
+    $("m-tps").textContent = rate ? fmt.rate(rate) : "—";
+    $("stats-toggle").title = m.ready ? phase : "warming up";
+    const unit = (value, u) => { const b = $(value[0]); b.replaceChildren(value[1]); if (u) b.append(el("small", "", u)); };
+    unit(["m-tg", last.tokens_per_second ? fmt.rate(last.tokens_per_second) : "—"], last.tokens_per_second ? "tok/s" : "");
+    unit(["m-pp", last.prompt_tokens_per_second ? fmt.rate(last.prompt_tokens_per_second) : "—"], last.prompt_tokens_per_second ? "tok/s" : "");
+    $("m-ttft").textContent = last.first_token_ms ? fmt.ms(last.first_token_ms) : "—";
+    $("m-cache").textContent = last.tokens_in ? Math.round(100 * last.tokens_cached / last.tokens_in) + "%" : "—";
+    $("m-io").textContent = last.tokens_in !== undefined ? fmt.count(last.tokens_in) + " → " + last.tokens_out : "—";
+    $("m-queue").textContent = m.queue_depth;
+    $("m-total").textContent = fmt.count(m.tokens_generated || 0);
+    $("m-model").textContent = (m.model || "no model") + " · " + (m.engine || "?");
+    $("m-ctx").style.width = (m.context_len ? 100 * m.context_tokens / m.context_len : 0).toFixed(1) + "%";
+    $("m-ctx-text").textContent = "· " + fmt.count(m.context_tokens) + " of " + fmt.count(m.context_len);
+    $("m-error").hidden = !m.last_error; $("m-error").textContent = m.last_error ? "Last error: " + m.last_error : "";
+  } catch (error) {
+    if (error.message !== "unauthorized") { $("led").className = "dot down"; $("m-tps").textContent = "—"; }
+  } finally { polling = false; }
+}
+$("stats-toggle").addEventListener("click", () => {
+  const open = $("stats-panel").hidden; $("stats-panel").hidden = !open; $("stats-toggle").setAttribute("aria-expanded", String(open));
+  if (open) { $("side").hidden = true; $("side-toggle").setAttribute("aria-expanded", "false"); }
+});
+$("side-toggle").addEventListener("click", () => {
+  const open = $("side").hidden; $("side").hidden = !open; $("side-toggle").setAttribute("aria-expanded", String(open));
+  if (open) { $("stats-panel").hidden = true; $("stats-toggle").setAttribute("aria-expanded", "false"); refreshSide(); }
+});
 
 async function refreshNotes() {
   const { lines } = await (await api("/notes")).json();
   if (!lines.length) return;
-  $("notes").replaceChildren(...lines.slice().reverse().map((line) => {
+  $("notes").replaceChildren(...lines.slice(-30).reverse().map((line) => {
     const row = el("div");
-    const match = line.match(/^(\d{4}-\d\d-\d\d \d\d:\d\dZ) (.*)$/);
-    if (match) { row.append(el("time", "", match[1] + "  "), document.createTextNode(match[2])); }
+    const match = line.match(/^(\d{4}-\d\d-\d\d (\d\d:\d\d)Z) (.*)$/);
+    if (match) { const t = el("time", "", match[2]); t.title = match[1]; row.append(t, document.createTextNode(match[3])); }
     else row.textContent = line;
     return row;
   }));
-}
-
-async function thumbnail(id) {
-  if (!images.has(id)) {
-    const blob = await (await api("/media/" + id)).blob();
-    images.set(id, URL.createObjectURL(blob));
-  }
-  return images.get(id);
 }
 
 async function refreshRuns() {
@@ -180,64 +547,19 @@ async function refreshRuns() {
     if (r.record === "result") { run.steps.push([r.capability, r.status]); run.media.push(...r.media); }
     if (r.record === "run_ended") Object.assign(run, { outcome: r.outcome, turns: r.turns, limit: r.limit, why: r.why });
   }
-  const latest = [...runs.values()].filter((run) => run.at).reverse().slice(0, 12);
+  const latest = [...runs.values()].filter((run) => run.at).reverse().slice(0, 10);
   if (!latest.length) return;
-  const nodes = [];
-  for (const run of latest) {
-    const node = el("div", "run");
-    node.append(el("div", "what", run.trigger + " under " + run.policy));
-    const tag = el("span", "tag " + (run.outcome === "finished" ? "finished" : "other"),
-      run.outcome ? run.outcome.replace("_", " ") + (run.limit ? ": " + run.limit : "") : "running");
-    node.append(tag);
-    const steps = el("div", "steps");
-    steps.append(el("span", "meta", run.id + " · " + ago(run.at) + (run.turns !== undefined ? " · " + run.turns + " turns" : "")));
-    for (const [capability, status] of run.steps) {
-      steps.append(document.createTextNode("  →  "), el("span", status, capability + (status === "ok" ? "" : " (" + status + ")")));
-    }
-    if (run.why) steps.append(document.createTextNode("  ·  " + run.why));
-    node.append(steps);
-    for (const id of run.media.slice(0, 2)) {
-      const image = el("img"); image.alt = "Frame taken during " + run.id;
-      thumbnail(id).then((url) => { image.src = url; }).catch(() => image.remove());
-      node.append(image);
-    }
-    nodes.push(node);
-  }
-  $("runs").replaceChildren(...nodes);
+  $("runs").replaceChildren(...latest.map((run) => {
+    const row = el("div");
+    const time = el("time", "", fmt.ago(run.at)); row.append(time);
+    row.append(run.trigger + " ");
+    for (const [capability, status] of run.steps) row.append("→ ", el("span", status === "ok" ? "" : "bad", capability + " "));
+    row.append(el("span", run.outcome && run.outcome !== "finished" ? "bad" : "", run.outcome ? "· " + run.outcome.replace("_", " ") + (run.limit ? ": " + run.limit : "") : "· running"));
+    return row;
+  }));
 }
 
-async function refresh() {
-  await refreshVitals();
-  await Promise.allSettled([refreshNotes(), refreshRuns()]);
-}
-
-$("ask").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const text = $("question").value.trim();
-  if (!text) return;
-  const chat = $("chat");
-  chat.querySelector(".empty")?.remove();
-  chat.append(el("div", "msg me", text));
-  const reply = el("div", "msg it wait", "thinking…");
-  chat.append(reply); chat.scrollTop = chat.scrollHeight;
-  $("question").value = "";
-  try {
-    const { id } = await (await api("/messages", { method: "POST", body: JSON.stringify({ text }) })).json();
-    for (;;) {
-      await new Promise((done) => setTimeout(done, 1200));
-      const message = await (await api("/messages/" + id)).json();
-      if (message.status !== "done") continue;
-      reply.classList.remove("wait");
-      reply.textContent = message.text
-        || "(no answer: " + message.outcome.replace("_", " ") + (message.why ? ", " + message.why : "") + ")";
-      break;
-    }
-  } catch (error) {
-    reply.textContent = "That did not go through: " + error.message;
-  }
-  chat.scrollTop = chat.scrollHeight;
-  refresh();
-});
+function refreshSide() { return $("side").hidden ? Promise.resolve() : Promise.allSettled([refreshNotes(), refreshRuns()]); }
 
 $("gate-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -246,12 +568,25 @@ $("gate-form").addEventListener("submit", (event) => {
   start();
 });
 
+let started = false;
 async function start() {
   $("gate").hidden = true; $("app").hidden = false;
-  await refresh();
+  if (!started) {
+    started = true;
+    const past = history().slice(-12);
+    if (!past.length) $("log").append(hello());
+    for (const entry of past) {
+      const exchange = new Exchange(entry.id, entry.text, entry.at);
+      $("log").append(exchange.root); exchange.follow();
+    }
+    scrollTo(0, document.body.scrollHeight);
+    setInterval(() => { if (!$("app").hidden && !document.hidden) refreshVitals(); }, 1000);
+    setInterval(() => { if (!$("app").hidden && !document.hidden) refreshSide(); }, 10000);
+  }
+  await refreshVitals(); refreshSide();
+  $("question").focus();
 }
-if (token) { start(); setInterval(() => { if (!$("app").hidden) refresh(); }, 8000); }
-else { showGate(""); setInterval(() => { if (!$("app").hidden) refresh(); }, 8000); }
+if (token) start(); else showGate("");
 </script>
 </body>
 </html>

@@ -30,7 +30,7 @@ use llisp_engine::EngineError;
 
 pub use config::Config;
 pub use context::Context;
-pub use ingress::{Answer, Ingress, Status, Vitals};
+pub use ingress::{Answer, Ingress, Status, ThreadAnswer, TurnStats, Vitals};
 pub use shell::Shell;
 
 #[derive(Debug)]

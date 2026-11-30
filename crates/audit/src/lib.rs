@@ -66,9 +66,17 @@ pub enum Event {
         ms: u64,
         /// The capability call the model made this turn, with arguments.
         call: Option<ToolCall>,
+        /// Calls the model made after the first in the same turn.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_calls: Vec<ToolCall>,
+        /// The thread of the run this turn belongs to; 0 is the run itself.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        thread: u32,
     },
     Result {
         turn: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        thread: u32,
         capability: String,
         status: Status,
         ms: u64,
@@ -83,6 +91,10 @@ pub enum Event {
         #[serde(flatten)]
         outcome: Outcome,
     },
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

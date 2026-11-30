@@ -125,12 +125,65 @@ pub struct GenerateRequest<'a> {
     pub grammar: Option<&'a Grammar>,
 }
 
-/// What the model produced in one turn: an answer, or one capability call.
+/// What the model produced in one turn: an answer, one capability call, or
+/// several calls at once. Several calls are independent pieces of work the
+/// model asked for together, as when a question names more than one thing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Output {
     Text(String),
     Call(ToolCall),
+    Calls(Vec<ToolCall>),
+}
+
+impl Output {
+    /// Read a turn's answer text. Output that opens with `{` is a call only
+    /// if it is nothing but calls, each a capability name and an object of
+    /// arguments, one after another. Anything else, a cut-off call
+    /// included, stays text for the shell to deal with.
+    pub fn read(content: &str) -> Output {
+        // Only the blanks the answer grammar itself keeps out of an
+        // answer's start: a wider trim would let an answer that the grammar
+        // took as text, for the other blank it opens with, be read as a call.
+        let text = content.trim_matches([' ', '\t', '\n', '\r']);
+        if !text.starts_with('{') {
+            return Output::Text(text.to_string());
+        }
+        let mut calls = Vec::new();
+        for call in serde_json::Deserializer::from_str(text).into_iter::<ToolCall>() {
+            match call {
+                Ok(call) if call.args.is_object() => calls.push(call),
+                _ => return Output::Text(text.to_string()),
+            }
+        }
+        match calls.len() {
+            0 => Output::Text(text.to_string()),
+            1 => Output::Call(calls.remove(0)),
+            _ => Output::Calls(calls),
+        }
+    }
+
+    /// The calls this output makes, none for an answer.
+    pub fn calls(&self) -> &[ToolCall] {
+        match self {
+            Output::Text(_) => &[],
+            Output::Call(call) => std::slice::from_ref(call),
+            Output::Calls(calls) => calls,
+        }
+    }
+}
+
+/// A piece of a turn, handed to the caller as it is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece<'a> {
+    /// The prompt is in: generation starts now.
+    Prefilled,
+    /// One token was generated, whatever it decoded to.
+    Token,
+    /// Reasoning text.
+    Thinking(&'a str),
+    /// Answer text, calls included.
+    Text(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +193,10 @@ pub struct Turn {
     pub tokens_out: u32,
     /// Input tokens that were already in the KV cache.
     pub tokens_cached: u32,
+    /// Time spent on the prompt (images included), and on generation, when
+    /// the engine measures them; zero otherwise.
+    pub prompt_ms: u64,
+    pub generate_ms: u64,
 }
 
 /// A model to load. Local engines read a GGUF file; a remote one takes the
@@ -166,11 +223,11 @@ pub trait Engine {
     /// Tokenize, so the shell can count against budgets.
     fn tokenize(&self, text: &str) -> Result<Vec<u32>>;
 
-    /// Generate one turn. `on_text` receives text as it is decoded.
+    /// Generate one turn. `on_piece` receives the turn as it is decoded.
     fn generate(
         &mut self,
         request: &GenerateRequest<'_>,
-        on_text: &mut dyn FnMut(&str),
+        on_piece: &mut dyn FnMut(Piece<'_>),
     ) -> Result<Turn>;
 
     // Optional. `None` means the shell takes `Optional::fallback`.
@@ -214,5 +271,33 @@ pub trait Engine {
             Optional::PauseResume => self.pause_resume().is_some(),
             Optional::VisualTokens => self.visual_tokens().is_some(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn several_calls_in_a_row_are_read_as_calls() {
+        let one = r#"{"capability":"camera.snapshot","args":{"camera":"cabin-inside"}}"#;
+        let two = r#"{"capability":"camera.snapshot","args":{"camera":"cabin-outside"}}"#;
+        assert!(matches!(Output::read(one), Output::Call(_)));
+        for joined in [
+            format!("{one}\n{two}"),
+            format!("{one}{two}"),
+            format!("{one} \n {two}\n"),
+        ] {
+            let Output::Calls(calls) = Output::read(&joined) else {
+                panic!("not calls: {joined}");
+            };
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].args["camera"], "cabin-outside");
+        }
+        // Anything else after the calls makes it all text.
+        let mixed = format!("{one}\nand then some");
+        assert_eq!(Output::read(&mixed), Output::Text(mixed.clone()));
+        let cut = format!("{one}\n{{\"capability\":\"camera.snap");
+        assert_eq!(Output::read(&cut), Output::Text(cut.clone()));
     }
 }

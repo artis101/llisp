@@ -4,7 +4,7 @@
 
 use std::{io::Write, time::Instant};
 
-use llisp_engine::{Engine, GenerateRequest, ModelRef, Role, Sampling, Segment};
+use llisp_engine::{Engine, GenerateRequest, ModelRef, Piece, Role, Sampling, Segment};
 use llisp_runtime::EdgeRuntime;
 
 fn main() {
@@ -39,9 +39,11 @@ fn main() {
                     max_tokens,
                     grammar: None,
                 },
-                &mut |text| {
-                    print!("{text}");
-                    let _ = std::io::stdout().flush();
+                &mut |piece| {
+                    if let Piece::Text(text) = piece {
+                        print!("{text}");
+                        let _ = std::io::stdout().flush();
+                    }
                 },
             )
             .expect("a turn");

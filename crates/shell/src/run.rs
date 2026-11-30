@@ -3,16 +3,19 @@
 //! around that. It only bounds the run with the message's policy and writes
 //! down everything that happens.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use llisp_audit::{Event, Outcome, Status};
 use llisp_caps::{CallError, CapError};
-use llisp_core::{CapabilitySpec, Message, MessageId, Policy, Priority, Usage, digest, now};
-use llisp_engine::{
-    EngineError, GenerateRequest, Grammar, Optional, Output, Role, Sampling, Segment,
+use llisp_core::{
+    CapId, CapabilitySpec, Message, MessageId, Policy, Priority, ToolCall, Usage, digest, now,
 };
+use llisp_engine::{
+    EngineError, GenerateRequest, Grammar, Optional, Output, Piece, Role, Sampling, Segment, Turn,
+};
+use serde_json::{Value, json};
 
-use crate::{Answer, Error, Shell};
+use crate::{Answer, Error, Ingress, Shell, ThreadAnswer, TurnStats};
 
 /// How many times a message is tried before the shell gives up on it, so
 /// one that always fails cannot block the queue.
@@ -79,9 +82,14 @@ impl Shell {
 
         let mark = self.context.mark();
         let tokens_at_mark = self.context_tokens;
-        let (outcome, answer) = match self.run(&run, &message, &policy) {
+        let (outcome, answer, threads) = match self.run(&run, &message, &policy) {
             Ok(ended) => ended,
             Err(error) => {
+                // The page starts over with the next attempt.
+                self.ingress.emit(
+                    message.id,
+                    json!({ "kind": "restart", "why": error.to_string() }),
+                );
                 // The run did not end. Nothing of it stays in the context,
                 // and the message waits in the queue to be tried again.
                 self.context.truncate(mark);
@@ -110,7 +118,7 @@ impl Shell {
                 self.context_tokens = tokens_at_mark;
             }
         }
-        self.finish(message.id, run, outcome, answer)?;
+        self.finish(message.id, run, outcome, answer, threads)?;
         let (tokens, segments) = (self.context_tokens, self.context.segments().len());
         self.ingress.update_vitals(|vitals| {
             vitals.messages_handled += 1;
@@ -131,9 +139,21 @@ impl Shell {
         run: String,
         outcome: Outcome,
         text: Option<String>,
+        threads: Vec<ThreadAnswer>,
     ) -> Result<(), Error> {
-        self.ingress.record(id, Answer { run, outcome, text })?;
+        let event = json!({ "kind": "done", "outcome": outcome, "text": text });
+        self.ingress.record(
+            id,
+            Answer {
+                run,
+                outcome,
+                text,
+                threads,
+            },
+        )?;
         self.ingress.queue().done(id)?;
+        self.ingress.emit(id, event);
+        self.ingress.close(id);
         Ok(())
     }
 
@@ -158,7 +178,7 @@ impl Shell {
             self.ingress.queue().pause(id)?;
             return Err(error.into());
         }
-        self.finish(id, run, outcome, None)?;
+        self.finish(id, run, outcome, None, Vec::new())?;
         Ok(Some(id))
     }
 
@@ -176,7 +196,7 @@ impl Shell {
         run: &str,
         message: &Message,
         policy: &Policy,
-    ) -> Result<(Outcome, Option<String>), Error> {
+    ) -> Result<(Outcome, Option<String>, Vec<ThreadAnswer>), Error> {
         // The message joins the context behind a header naming what it may
         // call. The header narrows the capability set; the prefix is the
         // same for every policy and stays warm.
@@ -212,88 +232,349 @@ impl Shell {
                 prefix: self.prefix,
             },
         )?;
+        self.ingress.emit(
+            message.id,
+            json!({ "kind": "start", "run": run, "policy": policy.id }),
+        );
 
-        let started = Instant::now();
-        let mut usage = Usage::default();
-        let mut answer = None;
-        let (outcome, failed) = loop {
-            usage.seconds = started.elapsed().as_secs();
-            if let Some(limit) = usage.reached(&policy.limits) {
-                break (
-                    Outcome::HitLimit {
-                        limit: limit.to_string(),
-                    },
-                    None,
-                );
+        let mut state = RunState {
+            id: run.to_string(),
+            message: message.id,
+            policy: policy.clone(),
+            grammar,
+            usage: Usage::default(),
+            started: Instant::now(),
+            turns: 0,
+            threads: 0,
+            owners: Vec::new(),
+        };
+        // Only a question is taken apart: a background message has one
+        // job, and its calls run one after another.
+        let may_fork = policy.priority == Priority::Question;
+        let ending = self.converse(&mut state, 0, may_fork)?;
+
+        self.audit.append(
+            run,
+            Event::RunEnded {
+                turns: state.turns,
+                tool_calls: state.usage.tool_calls,
+                outcome: ending.outcome.clone(),
+            },
+        )?;
+        match ending.failed {
+            Some(error) => Err(error.into()),
+            None => Ok((ending.outcome, ending.answer, ending.threads)),
+        }
+    }
+
+    /// Turns until an answer, a limit or a failure: the run itself as
+    /// thread 0, or one of its threads.
+    fn converse(
+        &mut self,
+        state: &mut RunState,
+        thread: u32,
+        may_fork: bool,
+    ) -> Result<Ending, Error> {
+        loop {
+            state.usage.seconds = state.started.elapsed().as_secs();
+            if let Some(limit) = state.usage.reached(&state.policy.limits) {
+                return Ok(Ending::new(Outcome::HitLimit {
+                    limit: limit.to_string(),
+                }));
             }
 
             let turn_started = Instant::now();
-            let request = GenerateRequest {
-                context: self.context.segments(),
-                sampling: Sampling::default(),
-                max_tokens: policy.limits.tokens,
-                grammar: grammar.as_ref(),
-            };
-            let turn = match self.engine.generate(&request, &mut |_| {}) {
+            let turn = match self.turn(state, thread) {
                 Ok(turn) => turn,
                 Err(error) => {
-                    break (
-                        Outcome::Interrupted {
+                    return Ok(Ending {
+                        failed: Some(error.clone()),
+                        ..Ending::new(Outcome::Interrupted {
                             why: error.to_string(),
-                        },
-                        Some(error),
-                    );
+                        })
+                    });
                 }
             };
-            usage.turns += 1;
-            // What the engine counted is the truth about the context's
-            // size: it includes images, which the shell cannot count.
-            self.context_tokens = turn.tokens_in + turn.tokens_out;
-            let seconds = turn_started.elapsed().as_secs_f64();
-            if seconds > 0.0 && turn.tokens_out > 0 {
-                let speed = f64::from(turn.tokens_out) / seconds;
-                self.ingress
-                    .update_vitals(|vitals| vitals.tokens_per_second = speed);
-            }
-            let record = |call| Event::Turn {
-                turn: usage.turns,
-                tokens_in: turn.tokens_in,
-                tokens_out: turn.tokens_out,
-                tokens_cached: turn.tokens_cached,
-                ms: turn_started.elapsed().as_millis() as u64,
-                call,
-            };
+            state.usage.turns += 1;
+            state.turns += 1;
+            let calls = turn.output.calls();
+            self.audit.append(
+                &state.id,
+                Event::Turn {
+                    turn: state.turns,
+                    tokens_in: turn.tokens_in,
+                    tokens_out: turn.tokens_out,
+                    tokens_cached: turn.tokens_cached,
+                    ms: turn_started.elapsed().as_millis() as u64,
+                    call: calls.first().cloned(),
+                    more_calls: calls.iter().skip(1).cloned().collect(),
+                    thread,
+                },
+            )?;
 
-            let call = match turn.output {
+            let calls = match turn.output {
                 // An empty answer means the turn's tokens ran out, usually
                 // while the model was still reasoning. That is a limit, not
                 // an answer.
                 Output::Text(text) if text.trim().is_empty() => {
-                    self.audit.append(run, record(None))?;
-                    break (
-                        Outcome::HitLimit {
-                            limit: "tokens".to_string(),
-                        },
-                        None,
-                    );
+                    return Ok(Ending::new(Outcome::HitLimit {
+                        limit: "tokens".to_string(),
+                    }));
                 }
                 Output::Text(text) => {
-                    self.audit.append(run, record(None))?;
                     self.context.push(Segment::new(Role::Model, text.clone()));
-                    answer = Some(text);
-                    break (Outcome::Finished, None);
+                    self.ingress.emit(
+                        state.message,
+                        json!({ "kind": "answer", "thread": thread, "text": text }),
+                    );
+                    return Ok(Ending {
+                        answer: Some(text),
+                        ..Ending::new(Outcome::Finished)
+                    });
                 }
-                Output::Call(call) => call,
+                Output::Call(call) => vec![call],
+                Output::Calls(calls) => calls,
             };
-            self.audit.append(run, record(Some(call.clone())))?;
-            self.context
-                .push(Segment::new(Role::Model, serde_json::to_string(&call)?));
 
-            // The host decides. Whatever comes back, refusals included,
-            // goes to the model as the result of its call.
-            let call_started = Instant::now();
-            let result = self.host.call(policy, &mut usage, &call);
-            let (status, text, media, succeeded) = match result {
+            // Several calls at once are several pieces of work: each gets a
+            // thread of its own, and an answer of its own.
+            if may_fork && calls.len() > 1 {
+                return self.fork(state, calls);
+            }
+
+            let written: Vec<String> = calls
+                .iter()
+                .map(serde_json::to_string)
+                .collect::<Result<_, _>>()?;
+            self.context
+                .push(Segment::new(Role::Model, written.join("\n")));
+            let mut goal = false;
+            for call in &calls {
+                let succeeded = self.execute(state, thread, call, None)?;
+                goal |= succeeded.is_some() && succeeded == state.policy.stop_after;
+            }
+            self.ingress
+                .queue()
+                .checkpoint(state.message, state.turns)?;
+
+            // Stop rule: the goal capability succeeded, so no turn is spent
+            // on the model saying so.
+            if goal {
+                return Ok(Ending::new(Outcome::Finished));
+            }
+        }
+    }
+
+    /// Run each call in a thread of its own. A thread sees the message, its
+    /// one call and that call's result, and answers for that alone; then
+    /// the context goes back to the message, so the next thread starts from
+    /// the same place. What stays in the conversation is the threads'
+    /// answers, one after another.
+    fn fork(&mut self, state: &mut RunState, calls: Vec<ToolCall>) -> Result<Ending, Error> {
+        let titles: Vec<String> = calls.iter().map(title).collect();
+        let first = state.threads + 1;
+        state.threads += calls.len() as u32;
+        let listed: Vec<Value> = titles
+            .iter()
+            .enumerate()
+            .map(|(index, title)| json!({ "thread": first + index as u32, "title": title }))
+            .collect();
+        self.ingress
+            .emit(state.message, json!({ "kind": "fork", "threads": listed }));
+
+        // Each call belongs to its thread: another thread asking for it is
+        // refused, so the threads stay apart.
+        state.owners = calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| (first + index as u32, titles[index].clone(), call.clone()))
+            .collect();
+        let mark = self.context.mark();
+        let mut threads = Vec::new();
+        for (index, call) in calls.iter().enumerate() {
+            let thread = first + index as u32;
+            self.context.truncate(mark);
+            self.context
+                .push(Segment::new(Role::Model, serde_json::to_string(call)?));
+            let others: Vec<&str> = titles
+                .iter()
+                .enumerate()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, title)| title.as_str())
+                .collect();
+            let note = format!(
+                "Thread {} of {}: {} only. Other threads look at {} and answer for it; \
+                 do not. Answer for {} alone, in a sentence or two.",
+                index + 1,
+                calls.len(),
+                titles[index],
+                others.join(", "),
+                titles[index]
+            );
+            // Each thread has the run's turn limit to itself; calls, images
+            // and time are the run's, shared.
+            let turns = state.usage.turns;
+            state.usage.turns = 0;
+            self.ingress.emit(
+                state.message,
+                json!({ "kind": "thread", "thread": thread, "title": titles[index] }),
+            );
+            self.execute(state, thread, call, Some(&note))?;
+            let ending = self.converse(state, thread, false)?;
+            state.usage.turns = turns;
+            self.ingress.emit(
+                state.message,
+                json!({
+                    "kind": "thread_end",
+                    "thread": thread,
+                    "outcome": ending.outcome,
+                }),
+            );
+            if ending.failed.is_some() {
+                self.context.truncate(mark);
+                return Ok(ending);
+            }
+            threads.push(ThreadAnswer {
+                title: titles[index].clone(),
+                outcome: ending.outcome,
+                text: ending.answer,
+            });
+        }
+        self.context.truncate(mark);
+        state.owners.clear();
+
+        let answered = threads.iter().any(|thread| thread.text.is_some());
+        let text = threads
+            .iter()
+            .map(|thread| match &thread.text {
+                Some(text) => format!("{}: {text}", thread.title),
+                None => format!("{}: no answer ({})", thread.title, said(&thread.outcome)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !answered {
+            let outcome = threads[0].outcome.clone();
+            return Ok(Ending {
+                threads,
+                ..Ending::new(outcome)
+            });
+        }
+        self.context.push(Segment::new(Role::Model, text.clone()));
+        Ok(Ending {
+            answer: Some(text),
+            threads,
+            ..Ending::new(Outcome::Finished)
+        })
+    }
+
+    /// One model turn, streamed to the message's live record as it comes.
+    fn turn(&mut self, state: &RunState, thread: u32) -> Result<Turn, EngineError> {
+        let ingress = self.ingress.clone();
+        ingress.emit(state.message, json!({ "kind": "turn", "thread": thread }));
+        ingress.update_vitals(|vitals| {
+            vitals.phase = "prefill".to_string();
+            vitals.live_tokens = 0;
+        });
+        let mut stream = Stream::new(&ingress, state.message, thread);
+        let request = GenerateRequest {
+            context: self.context.segments(),
+            sampling: Sampling::default(),
+            max_tokens: state.policy.limits.tokens,
+            grammar: state.grammar.as_ref(),
+        };
+        let result = self
+            .engine
+            .generate(&request, &mut |piece| stream.piece(piece));
+        ingress.update_vitals(|vitals| vitals.phase = "idle".to_string());
+        let turn = result?;
+        // What the engine counted is the truth about the context's size:
+        // it includes images, which the shell cannot count.
+        self.context_tokens = turn.tokens_in + turn.tokens_out;
+
+        // The engine's own timings where it has them, the stream's if not.
+        let prompt_ms = match turn.prompt_ms {
+            0 => stream.prefill_ms(),
+            ms => ms,
+        };
+        let generate_ms = match turn.generate_ms {
+            0 => stream.generate_ms(),
+            ms => ms,
+        };
+        let per_second = |tokens: u32, ms: u64| {
+            if ms == 0 {
+                0.0
+            } else {
+                f64::from(tokens) * 1000.0 / ms as f64
+            }
+        };
+        let stats = TurnStats {
+            tokens_in: turn.tokens_in,
+            tokens_cached: turn.tokens_cached,
+            tokens_out: turn.tokens_out,
+            prompt_ms,
+            generate_ms,
+            first_token_ms: stream.first_token_ms(),
+            prompt_tokens_per_second: per_second(
+                turn.tokens_in.saturating_sub(turn.tokens_cached),
+                prompt_ms,
+            ),
+            tokens_per_second: per_second(turn.tokens_out, generate_ms),
+        };
+        ingress.emit(
+            state.message,
+            json!({ "kind": "turn_end", "thread": thread, "stats": stats }),
+        );
+        ingress.update_vitals(|vitals| {
+            if stats.tokens_per_second > 0.0 {
+                vitals.tokens_per_second = stats.tokens_per_second;
+            }
+            vitals.tokens_generated += u64::from(stats.tokens_out);
+            vitals.live_tokens = 0;
+            vitals.last_turn = Some(stats);
+        });
+        Ok(turn)
+    }
+
+    /// Call one capability and put its result in the context. The host
+    /// decides; whatever comes back, refusals included, goes to the model
+    /// as the result of its call.
+    fn execute(
+        &mut self,
+        state: &mut RunState,
+        thread: u32,
+        call: &ToolCall,
+        note: Option<&str>,
+    ) -> Result<Option<CapId>, Error> {
+        self.ingress.emit(
+            state.message,
+            json!({
+                "kind": "call",
+                "thread": thread,
+                "capability": call.capability,
+                "args": call.args,
+            }),
+        );
+        let call_started = Instant::now();
+        // A thread asking for what another thread looks at is refused.
+        let mine = state
+            .owners
+            .iter()
+            .find(|(owner, _, _)| *owner == thread)
+            .map(|(_, title, _)| title.clone());
+        let refusal = state
+            .owners
+            .iter()
+            .find(|(owner, _, taken)| *owner != thread && taken == call)
+            .zip(mine)
+            .map(|((owner, title, _), mine)| {
+                format!(
+                    "refused: thread {owner} looks at {title} and answers for it. \
+                     Answer for {mine} alone, from what you already have."
+                )
+            });
+        let (status, text, media, succeeded) = match refusal {
+            Some(why) => (Status::Refused, why, Vec::new(), None),
+            None => match self.host.call(&state.policy, &mut state.usage, call) {
                 Ok((id, result)) => (Status::Ok, result.value.to_string(), result.media, Some(id)),
                 Err(error) => {
                     let status = match &error {
@@ -304,54 +585,54 @@ impl Shell {
                     };
                     (status, error.to_string(), Vec::new(), None)
                 }
-            };
-            self.audit.append(
-                run,
-                Event::Result {
-                    turn: usage.turns,
-                    capability: call.capability.clone(),
-                    status,
-                    ms: call_started.elapsed().as_millis() as u64,
-                    digest: if status == Status::Ok {
-                        digest(text.as_bytes())
-                    } else {
-                        text.clone()
-                    },
-                    media: media.iter().map(|handle| handle.id.clone()).collect(),
-                },
-            )?;
-            let result = Segment {
-                role: Role::Result,
-                text,
-                media,
-            };
-            // With KV append the result's tokens go straight into the cache.
-            // Without it, the result is resent as part of the next request.
-            if let Some(kv) = self.engine.kv_append() {
-                kv.append(&result)?;
-            }
-            self.context.push(result);
-            self.ingress.queue().checkpoint(message.id, usage.turns)?;
-
-            // Stop rule: the goal capability succeeded, so no turn is spent
-            // on the model saying so.
-            if succeeded.is_some() && succeeded == policy.stop_after {
-                break (Outcome::Finished, None);
-            }
+            },
         };
-
+        let ms = call_started.elapsed().as_millis() as u64;
+        let media_ids: Vec<String> = media.iter().map(|handle| handle.id.clone()).collect();
         self.audit.append(
-            run,
-            Event::RunEnded {
-                turns: usage.turns,
-                tool_calls: usage.tool_calls,
-                outcome: outcome.clone(),
+            &state.id,
+            Event::Result {
+                turn: state.turns,
+                thread,
+                capability: call.capability.clone(),
+                status,
+                ms,
+                digest: if status == Status::Ok {
+                    digest(text.as_bytes())
+                } else {
+                    text.clone()
+                },
+                media: media_ids.clone(),
             },
         )?;
-        match failed {
-            Some(error) => Err(error.into()),
-            None => Ok((outcome, answer)),
+        self.ingress.emit(
+            state.message,
+            json!({
+                "kind": "result",
+                "thread": thread,
+                "capability": call.capability,
+                "status": status,
+                "ms": ms,
+                "text": preview(&text),
+                "media": media_ids,
+            }),
+        );
+        let text = match note {
+            Some(note) => format!("[{note}]\n{text}"),
+            None => text,
+        };
+        let result = Segment {
+            role: Role::Result,
+            text,
+            media,
+        };
+        // With KV append the result's tokens go straight into the cache.
+        // Without it, the result is resent as part of the next request.
+        if let Some(kv) = self.engine.kv_append() {
+            kv.append(&result)?;
         }
+        self.context.push(result);
+        Ok(succeeded)
     }
 
     /// Tokens in the context: what the engine last counted when it has
@@ -366,5 +647,201 @@ impl Shell {
             .filter_map(|segment| self.engine.tokenize(&segment.text).ok())
             .map(|tokens| tokens.len() as u32)
             .sum()
+    }
+}
+
+/// One run in progress: what it may do and what it has used.
+struct RunState {
+    id: String,
+    message: MessageId,
+    policy: Policy,
+    grammar: Option<Grammar>,
+    usage: Usage,
+    started: Instant,
+    /// Turns across every thread, for the record.
+    turns: u32,
+    /// The last thread number handed out; the run itself is thread 0.
+    threads: u32,
+    /// While the run is forked: each thread, what it is about, and the
+    /// call that is its own.
+    owners: Vec<(u32, String, ToolCall)>,
+}
+
+/// How the run, or one of its threads, ended.
+struct Ending {
+    outcome: Outcome,
+    answer: Option<String>,
+    /// The engine failed: the run did not end, and is tried again.
+    failed: Option<EngineError>,
+    threads: Vec<ThreadAnswer>,
+}
+
+impl Ending {
+    fn new(outcome: Outcome) -> Ending {
+        Ending {
+            outcome,
+            answer: None,
+            failed: None,
+            threads: Vec::new(),
+        }
+    }
+}
+
+/// How often a turn reports its speed while it runs.
+const STATS_EVERY: Duration = Duration::from_millis(250);
+
+/// One turn as the page sees it: pieces become events, and the speed is
+/// reported as it goes.
+struct Stream<'a> {
+    ingress: &'a Ingress,
+    message: MessageId,
+    thread: u32,
+    started: Instant,
+    prefilled: Option<Instant>,
+    first_token: Option<Instant>,
+    ended: Option<Instant>,
+    tokens: u32,
+    reported: Instant,
+    /// Whether the answer text is shown as it comes. Not when it opens
+    /// like a call: the call is shown as one once it is read.
+    shown: Option<bool>,
+}
+
+impl<'a> Stream<'a> {
+    fn new(ingress: &'a Ingress, message: MessageId, thread: u32) -> Stream<'a> {
+        let now = Instant::now();
+        Stream {
+            ingress,
+            message,
+            thread,
+            started: now,
+            prefilled: None,
+            first_token: None,
+            ended: None,
+            tokens: 0,
+            reported: now,
+            shown: None,
+        }
+    }
+
+    fn emit(&self, event: Value) {
+        self.ingress.emit(self.message, event);
+    }
+
+    fn piece(&mut self, piece: Piece<'_>) {
+        match piece {
+            Piece::Prefilled => {
+                let now = Instant::now();
+                self.prefilled = Some(now);
+                self.reported = now;
+                self.emit(json!({
+                    "kind": "prefilled",
+                    "thread": self.thread,
+                    "ms": self.prefill_ms(),
+                }));
+                self.ingress
+                    .update_vitals(|vitals| vitals.phase = "generating".to_string());
+            }
+            Piece::Token => {
+                let now = Instant::now();
+                self.tokens += 1;
+                self.first_token.get_or_insert(now);
+                self.ended = Some(now);
+                if self.reported.elapsed() >= STATS_EVERY {
+                    self.report();
+                }
+            }
+            Piece::Thinking(text) => {
+                self.emit(json!({ "kind": "thinking", "thread": self.thread, "text": text }));
+            }
+            Piece::Text(text) => {
+                if self.shown.is_none()
+                    && let Some(first) = text.trim_start().chars().next()
+                {
+                    self.shown = Some(first != '{');
+                }
+                if self.shown == Some(true) {
+                    self.emit(json!({ "kind": "text", "thread": self.thread, "text": text }));
+                }
+            }
+        }
+    }
+
+    fn report(&mut self) {
+        self.reported = Instant::now();
+        let rate = match self.prefilled {
+            Some(at) if at.elapsed().as_secs_f64() > 0.0 => {
+                f64::from(self.tokens) / at.elapsed().as_secs_f64()
+            }
+            _ => 0.0,
+        };
+        self.emit(json!({
+            "kind": "stats",
+            "thread": self.thread,
+            "tokens": self.tokens,
+            "tokens_per_second": rate,
+        }));
+        let tokens = self.tokens;
+        self.ingress.update_vitals(|vitals| {
+            vitals.live_tokens = tokens;
+            vitals.tokens_per_second = rate;
+        });
+    }
+
+    fn prefill_ms(&self) -> u64 {
+        let end = self.prefilled.unwrap_or_else(Instant::now);
+        end.duration_since(self.started).as_millis() as u64
+    }
+
+    fn generate_ms(&self) -> u64 {
+        match (self.prefilled, self.ended) {
+            (Some(from), Some(to)) => to.duration_since(from).as_millis() as u64,
+            _ => 0,
+        }
+    }
+
+    fn first_token_ms(&self) -> u64 {
+        self.first_token
+            .map_or(0, |at| at.duration_since(self.started).as_millis() as u64)
+    }
+}
+
+/// What a thread is about, from its call: the arguments' values, or the
+/// capability's name when it takes none.
+fn title(call: &ToolCall) -> String {
+    let values: Vec<String> = call
+        .args
+        .as_object()
+        .into_iter()
+        .flat_map(|args| args.values())
+        .filter_map(|value| match value {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            Value::Bool(flag) => Some(flag.to_string()),
+            _ => None,
+        })
+        .collect();
+    if values.is_empty() {
+        call.capability.clone()
+    } else {
+        values.join(" ")
+    }
+}
+
+/// An outcome in a few words, for a thread that did not answer.
+fn said(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Finished => "finished".to_string(),
+        Outcome::HitLimit { limit } => format!("hit the {limit} limit"),
+        Outcome::FailedCheck { why } | Outcome::Interrupted { why } => why.clone(),
+    }
+}
+
+/// A result as the page shows it: the start of it.
+fn preview(text: &str) -> String {
+    const KEEP: usize = 600;
+    match text.char_indices().nth(KEEP) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
     }
 }

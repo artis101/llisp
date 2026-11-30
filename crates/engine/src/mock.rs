@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::{
-    Description, Engine, EngineError, GenerateRequest, ModelRef, Output, PrefixCache, Result,
-    Segment, Turn,
+    Description, Engine, EngineError, GenerateRequest, ModelRef, Output, Piece, PrefixCache,
+    Result, Segment, Turn,
 };
 
 /// An engine that replays a script. It lets the harness be built and tested
@@ -15,6 +15,9 @@ pub struct MockEngine {
     saved: BTreeSet<String>,
     /// Number of context segments seen by each `generate` call.
     pub seen: Vec<usize>,
+    /// When set, each turn streams thinking and then its text word by
+    /// word, this long apart.
+    drip: Option<std::time::Duration>,
 }
 
 impl MockEngine {
@@ -26,6 +29,12 @@ impl MockEngine {
             script: script.into_iter().collect(),
             ..MockEngine::default()
         }
+    }
+
+    /// Stream each turn slowly, as a real model would.
+    pub fn with_drip(mut self, delay: std::time::Duration) -> Self {
+        self.drip = Some(delay);
+        self
     }
 
     /// Also offer the optional prefix cache.
@@ -63,7 +72,7 @@ impl Engine for MockEngine {
     fn generate(
         &mut self,
         request: &GenerateRequest<'_>,
-        on_text: &mut dyn FnMut(&str),
+        on_piece: &mut dyn FnMut(Piece<'_>),
     ) -> Result<Turn> {
         if self.model.is_none() {
             return Err(EngineError::NotLoaded);
@@ -74,18 +83,43 @@ impl Engine for MockEngine {
             .pop_front()
             .ok_or_else(|| EngineError::Backend("the mock's script ran out".to_string()))?;
         let count = |text: &str| text.split_whitespace().count() as u32;
+        on_piece(Piece::Prefilled);
+        if let Some(delay) = self.drip {
+            // Word by word, so a page can be tried against a live stream.
+            let thinking = "Looking at what was asked and what I can call.";
+            for word in thinking.split_inclusive(' ') {
+                std::thread::sleep(delay);
+                on_piece(Piece::Token);
+                on_piece(Piece::Thinking(word));
+            }
+        }
         let tokens_out = match &output {
             Output::Text(text) => {
-                on_text(text);
+                match self.drip {
+                    Some(delay) => {
+                        for word in text.split_inclusive(' ') {
+                            std::thread::sleep(delay);
+                            on_piece(Piece::Token);
+                            on_piece(Piece::Text(word));
+                        }
+                    }
+                    None => on_piece(Piece::Text(text)),
+                }
                 count(text)
             }
-            Output::Call(call) => count(&call.args.to_string()) + 1,
+            calls => calls
+                .calls()
+                .iter()
+                .map(|call| count(&call.args.to_string()) + 1)
+                .sum(),
         };
         Ok(Turn {
             output,
             tokens_in: request.context.iter().map(|s| count(&s.text)).sum(),
             tokens_out,
             tokens_cached: 0,
+            prompt_ms: 0,
+            generate_ms: 0,
         })
     }
 

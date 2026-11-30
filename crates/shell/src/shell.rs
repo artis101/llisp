@@ -15,10 +15,12 @@ use crate::{
 
 /// How the model calls a capability. The grammar enforces the shape where
 /// the engine has one; this tells the model what the shape is for.
-const CALLING: &str = "\nTo call a capability, reply with exactly one JSON object and nothing else: \
+const CALLING: &str = "\nTo call a capability, reply with JSON and nothing else: \
 {\"capability\":\"<name>\",\"args\":{...}}, where args holds the arguments by name, \
 or {} when there are none. Its result arrives as the next message. \
-When you have what you need, reply in plain text.\n";
+When a question is about several things, such as two cameras, reply with one call for \
+each, one after another: each runs in a thread of its own and you answer for each \
+separately. When you have what you need, reply in plain text.\n";
 
 /// A capability's arguments as the model should read them: `camera: string`
 /// or `last?: integer`, not a JSON Schema it might copy back as arguments.

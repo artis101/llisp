@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use llisp_core::{MediaHandle, MediaKind, ToolCall};
+use llisp_core::{MediaHandle, MediaKind};
 use serde_json::{Value, json};
 
 use crate::http::{Client, HttpError};
 use crate::{
     Description, Engine, EngineError, GenerateRequest, GrammarDecoding, ImageInput, ModelRef,
-    Output, Result, Role, Segment, Turn,
+    Output, Piece, Result, Role, Segment, Turn,
 };
 
 /// How long `/props` and `/tokenize` may take.
@@ -220,23 +220,6 @@ fn content(parts: Vec<Part>) -> Value {
     Value::Array(out)
 }
 
-/// What the model's answer is. Output that opens with `{` is a call only if
-/// it is exactly one: a capability name and an object of arguments. Anything
-/// else, a cut-off call included, stays text for the shell to deal with.
-fn output(content: &str) -> Output {
-    // Only the blanks the answer grammar itself keeps out of an answer's
-    // start: a wider trim would let an answer that the grammar took as
-    // text, for the other blank it opens with, be read as a call.
-    let text = content.trim_matches([' ', '\t', '\n', '\r']);
-    if !text.starts_with('{') {
-        return Output::Text(text.to_string());
-    }
-    match serde_json::from_str::<ToolCall>(text) {
-        Ok(call) if call.args.is_object() => Output::Call(call),
-        _ => Output::Text(text.to_string()),
-    }
-}
-
 /// Standard base64 with padding, for `data:` URLs.
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -262,6 +245,14 @@ fn count(response: &Value, pointer: &str) -> Option<u32> {
         .pointer(pointer)
         .and_then(Value::as_u64)
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// A duration llama-server reports in milliseconds, as a float.
+fn millis(response: &Value, pointer: &str) -> u64 {
+    response
+        .pointer(pointer)
+        .and_then(Value::as_f64)
+        .map_or(0, |ms| ms.max(0.0) as u64)
 }
 
 impl Engine for RemoteEngine {
@@ -329,7 +320,7 @@ impl Engine for RemoteEngine {
     fn generate(
         &mut self,
         request: &GenerateRequest<'_>,
-        on_text: &mut dyn FnMut(&str),
+        on_piece: &mut dyn FnMut(Piece<'_>),
     ) -> Result<Turn> {
         let Some(model) = &self.model else {
             return Err(EngineError::NotLoaded);
@@ -361,7 +352,7 @@ impl Engine for RemoteEngine {
                     self.base_url
                 ))
             })?;
-        let mut output = output(content);
+        let mut output = Output::read(content);
         // A reply cut off by the token limit in the middle of a call is a
         // fragment of JSON, not an answer. It is reported as no text at all,
         // which the shell records as the token limit being hit.
@@ -372,8 +363,15 @@ impl Engine for RemoteEngine {
         if cut_off && matches!(&output, Output::Text(text) if text.starts_with('{')) {
             output = Output::Text(String::new());
         }
+        on_piece(Piece::Prefilled);
+        if let Some(reasoning) = response
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(Value::as_str)
+        {
+            on_piece(Piece::Thinking(reasoning));
+        }
         if let Output::Text(text) = &output {
-            on_text(text);
+            on_piece(Piece::Text(text));
         }
         Ok(Turn {
             output,
@@ -382,6 +380,8 @@ impl Engine for RemoteEngine {
             tokens_cached: count(&response, "/timings/cache_n")
                 .or_else(|| count(&response, "/usage/prompt_tokens_details/cached_tokens"))
                 .unwrap_or(0),
+            prompt_ms: millis(&response, "/timings/prompt_ms"),
+            generate_ms: millis(&response, "/timings/predicted_ms"),
         })
     }
 
@@ -410,6 +410,7 @@ mod tests {
     use super::*;
     use crate::http::fake::{self, Server};
     use crate::{Grammar, Optional, Sampling};
+    use llisp_core::ToolCall;
 
     fn props(vision: bool) -> String {
         fake::ok(&json!({
@@ -469,8 +470,10 @@ mod tests {
         };
         engine.load(&model()).unwrap();
         let mut heard = Vec::new();
-        let turn = engine.generate(&request(context, grammar), &mut |text| {
-            heard.push(text.to_string())
+        let turn = engine.generate(&request(context, grammar), &mut |piece| {
+            if let Piece::Text(text) = piece {
+                heard.push(text.to_string());
+            }
         });
         let mut requests = server.requests();
         assert_eq!(requests[0].line, "GET /props");
@@ -839,6 +842,8 @@ mod tests {
                 tokens_in: 24,
                 tokens_out: 59,
                 tokens_cached: 20,
+                prompt_ms: 0,
+                generate_ms: 0,
             }
         );
         assert_eq!(heard, ["Hello there."]);
@@ -907,6 +912,8 @@ mod tests {
                 tokens_in: 0,
                 tokens_out: 0,
                 tokens_cached: 0,
+                prompt_ms: 0,
+                generate_ms: 0,
             }
         );
     }
@@ -983,7 +990,11 @@ mod tests {
                         max_tokens: 1024,
                         grammar: Some(grammar),
                     },
-                    &mut |text| heard.push(text.to_string()),
+                    &mut |piece| {
+                        if let Piece::Text(text) = piece {
+                            heard.push(text.to_string());
+                        }
+                    },
                 )
                 .unwrap();
             println!("turn: {turn:?}");
