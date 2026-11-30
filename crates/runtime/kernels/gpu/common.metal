@@ -155,9 +155,11 @@ static inline float4 halves4(uint2 words) {
     return float4(as_type<half4>(words));
 }
 
-// `x` with element j negated where bit j of `bits` is set.
+// `x` with element j negated where bit j of `bits` is set. A select: the
+// same thing as an exclusive-or on the sign bits made the IQ2 kernels 5
+// to 8% slower on an M4.
 static inline float4 flip4(float4 x, uint bits) {
-    return as_type<float4>(as_type<uint4>(x) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    return select(x, -x, (uint4(bits) & uint4(1, 2, 4, 8)) != 0u);
 }
 
 // The full eight sign bits of an IQ2 sign index: the seven stored ones and
