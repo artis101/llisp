@@ -127,6 +127,64 @@ pub const TILE_PAIRS: usize = 32;
 const TILE_ROWS: usize = 64;
 const TILE_THREADS: usize = 128;
 
+/// A whole number from -2047 to 2047 as the bits of an IEEE half, which
+/// holds it exactly.
+fn half_bits(value: i32) -> u32 {
+    let n = value.unsigned_abs();
+    if n == 0 {
+        return 0;
+    }
+    let exponent = 31 - n.leading_zeros();
+    let sign = if value < 0 { 0x8000 } else { 0 };
+    sign | (exponent + 15) << 10 | (n << (10 - exponent)) & 0x3ff
+}
+
+/// The grid a codebook format's matvec decodes with, as halves: the name
+/// it has in the kernel's source (`<grid>_h`) and its entries, each of
+/// eight values, value j in half j, two halves to a word, low first. The
+/// values are small whole numbers, which a half holds exactly, and a half
+/// becomes a float on the device for next to nothing, where pulling a
+/// byte out of a word and converting it costs several instructions a
+/// weight.
+fn half_grid(format: Format) -> Option<(&'static str, Vec<[u32; 4]>)> {
+    use crate::quant::tables;
+    let entries = |grid: &[u64], signed: bool| -> Vec<[u32; 4]> {
+        let value = |entry: u64, j: usize| {
+            let byte = (entry >> (8 * j)) as u8;
+            half_bits(if signed {
+                i32::from(byte as i8)
+            } else {
+                i32::from(byte)
+            })
+        };
+        grid.iter()
+            .map(|&entry| {
+                std::array::from_fn(|j| value(entry, 2 * j) | value(entry, 2 * j + 1) << 16)
+            })
+            .collect()
+    };
+    Some(match format {
+        Format::Iq2Xxs => ("iq2xxs_grid_h", entries(&tables::IQ2XXS_GRID, false)),
+        Format::Iq2Xs => ("iq2xs_grid_h", entries(&tables::IQ2XS_GRID, false)),
+        Format::Iq2S => ("iq2s_grid_h", entries(&tables::IQ2S_GRID, false)),
+        Format::Iq1S => ("iq1s_grid_h", entries(&tables::IQ1S_GRID, true)),
+        _ => return None,
+    })
+}
+
+/// [`half_grid`] as Metal source, `constant uint4 name[] = { ... };`, or
+/// nothing for a format without one.
+fn half_tables(format: Format) -> String {
+    let Some((name, entries)) = half_grid(format) else {
+        return String::new();
+    };
+    let mut out = format!("constant uint4 {name}[{}] = {{\n", entries.len());
+    for [a, b, c, d] in entries {
+        out += &format!("    {{0x{a:08x}, 0x{b:08x}, 0x{c:08x}, 0x{d:08x}}},\n");
+    }
+    out + "};\n"
+}
+
 /// The E2M1 decode MXFP4 and NVFP4 share.
 const FP4: &str = include_str!("../kernels/gpu/fp4.metal");
 
@@ -445,8 +503,11 @@ impl Gpu {
             let mut matmat_half = HashMap::new();
             for kernel in MATVEC {
                 let source = format!(
-                    "#define MATVEC_SPAN {}\n{}\n{}",
-                    kernel.span, kernel.prelude, kernel.source
+                    "#define MATVEC_SPAN {}\n{}\n{}\n{}",
+                    kernel.span,
+                    kernel.prelude,
+                    half_tables(kernel.format),
+                    kernel.source
                 );
                 let pipeline = compile(&device, &source, kernel.name)?;
                 if pipeline.threadExecutionWidth() != LANES {

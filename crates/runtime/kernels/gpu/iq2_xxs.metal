@@ -4,13 +4,15 @@
 // are a little-endian word of four 7-bit sign indices from the bottom and
 // a 4-bit scale `s` on top. A weight is d * (0.5 + s) * 0.25 * grid value
 // * sign. Needs iq2_xxs_grid.metal.
+// The matvec reads the same grid as halves, iq2xxs_grid_h, which gpu.rs
+// makes (half_tables).
 //
 // Two lanes share a group, each taking sixteen weights: its two index
 // bytes are one word, and the group's sign and scale word is read by two
 // lanes instead of four. The 32 lanes cover two blocks per step. The
 // group's sum is scaled once, and the 0.25 once per row, as in ggml's
-// kernel_mul_mv_iq2_xxs_f32 (ggml-metal, mul_mv.metal, MIT). Grid bytes
-// and signs as in iq2_s.metal (bytes4, flip4).
+// kernel_mul_mv_iq2_xxs_f32 (ggml-metal, mul_mv.metal, MIT). Grid and
+// signs as in iq2_s.metal (halves4, flip4).
 //
 // Each SIMD group takes four rows (MATVEC_SPAN, set in gpu.rs), a step's
 // inputs loaded once for all four: a row alone is too little work for a
@@ -51,12 +53,12 @@ kernel void matvec_iq2_xxs(device const uchar *w [[buffer(0)]],
                     device const uchar *q = block + 2 + 8 * s;
                     const uint idx = u16_at(q + 2 * side);
                     const uint aux = u16_at(q + 4) | (u16_at(q + 6) << 16);
-                    const uint2 g0 = iq2xxs_grid[idx & 255u];
-                    const uint2 g1 = iq2xxs_grid[idx >> 8];
+                    const uint4 g0 = iq2xxs_grid_h[idx & 255u];
+                    const uint4 g1 = iq2xxs_grid_h[idx >> 8];
                     const uint s0 = iq2_signs((aux >> shift) & 127u);
                     const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
-                    const float part = dot(flip4(x0, s0), bytes4(g0.x)) + dot(flip4(x1, s0 >> 4), bytes4(g0.y))
-                                     + dot(flip4(x2, s1), bytes4(g1.x)) + dot(flip4(x3, s1 >> 4), bytes4(g1.y));
+                    const float part = dot(flip4(x0, s0), halves4(g0.xy)) + dot(flip4(x1, s0 >> 4), halves4(g0.zw))
+                                     + dot(flip4(x2, s1), halves4(g1.xy)) + dot(flip4(x3, s1 >> 4), halves4(g1.zw));
                     sum[i] += half_even(block) * (0.5f + float(aux >> 28)) * part;
                 }
             }

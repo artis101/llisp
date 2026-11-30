@@ -147,11 +147,12 @@ static inline float4 signed4(uint magnitudes, uint bits) {
     return float4(as_type<char4>((magnitudes ^ (ones * 255u)) + ones));
 }
 
-// The four bytes of `word`, low first, as floats, exactly: each byte is
-// put in the mantissa of 2^23, and 2^23 taken off again. Cheaper on the
-// device than converting the bytes.
-static inline float4 bytes4(uint word) {
-    return as_type<float4>(((uint4(word) >> uint4(0, 8, 16, 24)) & 0xffu) | 0x4b000000u) - 8388608.0f;
+// Four halves, two to a word, low first, as floats: exact. The codebook
+// grids are kept as halves (see half_tables in gpu.rs) because this costs
+// next to nothing on the device, where taking bytes out of a word and
+// converting them costs several instructions a weight.
+static inline float4 halves4(uint2 words) {
+    return float4(as_type<half4>(words));
 }
 
 // `x` with element j negated where bit j of `bits` is set.

@@ -4,14 +4,17 @@
 // with bits 2l and 2l + 1 of qh[g] above it; their signs are the plain
 // byte signs[4g + l], bit j for weight j. Scales as IQ2_XS. A weight is
 // d * (0.5 + s) * 0.25 * grid value * sign. Needs iq2_s_grid.metal.
+// The matvec reads the same grid as halves, iq2s_grid_h, which gpu.rs
+// makes (half_tables).
 //
 // Lane k of each half of the SIMD group takes the sixteen weights from
 // 16k, two eights that share their qh and scale bytes, so the 32 lanes
-// cover two blocks per step. The grid bytes become floats by the bytes4
-// trick and the signs negate the inputs (flip4), both in common.metal:
-// on this device those are cheaper than converting signed bytes, and the
-// time here goes to that arithmetic more than to memory. The decode
-// follows ggml's kernel_mul_mv_iq2_s_f32 (ggml-metal, mul_mv.metal, MIT).
+// cover two blocks per step. The grid is read as halves (halves4) and
+// the signs negate the inputs (flip4), both in common.metal: on this
+// device those are cheaper than converting signed bytes, and the time
+// here goes to that arithmetic and the grid lookups more than to memory.
+// The decode follows ggml's kernel_mul_mv_iq2_s_f32 (ggml-metal,
+// mul_mv.metal, MIT).
 //
 // Each SIMD group takes four rows (MATVEC_SPAN, set in gpu.rs), a step's
 // inputs loaded once for all four: a row alone is too little work for a
@@ -46,11 +49,11 @@ kernel void matvec_iq2_s(device const uchar *w [[buffer(0)]],
                     const uint qs = u16_at(block + 2 + 2 * k);
                     const uint signs = u16_at(block + 34 + 2 * k);
                     const uint qh = uint(block[66 + k / 2]) >> (4 * (k % 2));
-                    const uint2 g0 = iq2s_grid[(qs & 255u) | ((qh << 8) & 0x300u)];
-                    const uint2 g1 = iq2s_grid[(qs >> 8) | ((qh << 6) & 0x300u)];
+                    const uint4 g0 = iq2s_grid_h[(qs & 255u) | ((qh << 8) & 0x300u)];
+                    const uint4 g1 = iq2s_grid_h[(qs >> 8) | ((qh << 6) & 0x300u)];
                     const uint s = (block[74 + k / 2] >> (4 * (k % 2))) & 15u;
-                    const float part = dot(flip4(x0, signs), bytes4(g0.x)) + dot(flip4(x1, signs >> 4), bytes4(g0.y))
-                                     + dot(flip4(x2, signs >> 8), bytes4(g1.x)) + dot(flip4(x3, signs >> 12), bytes4(g1.y));
+                    const float part = dot(flip4(x0, signs), halves4(g0.xy)) + dot(flip4(x1, signs >> 4), halves4(g0.zw))
+                                     + dot(flip4(x2, signs >> 8), halves4(g1.xy)) + dot(flip4(x3, signs >> 12), halves4(g1.zw));
                     sum[i] += half_even(block) * (0.5f + float(s)) * part;
                 }
             }

@@ -5,6 +5,8 @@
 // `l` is qs[4g + l] with bits 3l to 3l + 2 of qh[g] above it, and a grid
 // entry is eight values from {-1, 0, 1}. A weight is
 // d * (2s + 1) * (value + delta), delta = +-0.125. Needs iq1_s_grid.metal.
+// The matvec reads the same grid as halves (halves4), iq1s_grid_h, which
+// gpu.rs makes (half_tables).
 //
 // Lane k of each half of the SIMD group takes the sixteen weights from
 // 16k, two eights that share a `qh` word, so the 32 lanes cover two
@@ -20,13 +22,6 @@
 // decode16's sixteen weights are those ggml's dequantize_iq1_s (ggml-metal,
 // dequantize.h, MIT) gives for one `il`, multiplied as iq1_s_block in
 // quant/iq.rs multiplies them.
-
-// The four values of a grid word, low first, as floats, exactly: each
-// byte, -1, 0 or 1, moved up by 128 and put in the mantissa of 2^23,
-// and 2^23 + 128 taken off again.
-static inline float4 grid4(uint word) {
-    return as_type<float4>(((uint4(word ^ 0x80808080u) >> uint4(0, 8, 16, 24)) & 0xffu) | 0x4b000000u) - 8388736.0f;
-}
 
 kernel void matvec_iq1_s(device const uchar *w [[buffer(0)]],
                          device const float *x [[buffer(1)]],
@@ -59,11 +54,11 @@ kernel void matvec_iq1_s(device const uchar *w [[buffer(0)]],
                     device const uchar *block = r + i * row_bytes + b * 50;
                     const uint h = u16_at(block + 34 + 2 * (k / 2));
                     const uint qs = u16_at(block + 2 + 2 * k);
-                    const uint2 g0 = iq1s_grid[(qs & 255u) | (((h >> low) & 7u) << 8)];
-                    const uint2 g1 = iq1s_grid[(qs >> 8) | (((h >> (low + 3)) & 7u) << 8)];
+                    const uint4 g0 = iq1s_grid_h[(qs & 255u) | (((h >> low) & 7u) << 8)];
+                    const uint4 g1 = iq1s_grid_h[(qs >> 8) | (((h >> (low + 3)) & 7u) << 8)];
                     const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
-                    const float part = dot(x0, grid4(g0.x)) + dot(x1, grid4(g0.y))
-                                     + dot(x2, grid4(g1.x)) + dot(x3, grid4(g1.y)) + delta * sumx;
+                    const float part = dot(x0, halves4(g0.xy)) + dot(x1, halves4(g0.zw))
+                                     + dot(x2, halves4(g1.xy)) + dot(x3, halves4(g1.zw)) + delta * sumx;
                     sum[i] += half_even(block) * float(2 * ((h >> 12) & 7u) + 1) * part;
                 }
             }

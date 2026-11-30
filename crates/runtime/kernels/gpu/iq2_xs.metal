@@ -4,10 +4,12 @@
 // low nibble the first sixteen and its high nibble the last sixteen. A
 // weight is d * (0.5 + s) * 0.25 * grid value * sign. Needs
 // iq2_xs_grid.metal.
+// The matvec reads the same grid as halves, iq2xs_grid_h, which gpu.rs
+// makes (half_tables).
 //
 // Lane k of each half of the SIMD group takes the sixteen weights from
 // 16k, two `qs` words that share a scale nibble, so the 32 lanes cover
-// two blocks per step. Grid bytes and signs as in iq2_s.metal (bytes4,
+// two blocks per step. Grid and signs as in iq2_s.metal (halves4,
 // flip4). The decode follows ggml's kernel_mul_mv_iq2_xs_f32 (ggml-metal,
 // mul_mv.metal, MIT).
 //
@@ -47,13 +49,13 @@ kernel void matvec_iq2_xs(device const uchar *w [[buffer(0)]],
                     device const uchar *block = r + i * row_bytes + b * 74;
                     const uint q0 = u16_at(block + 2 + 4 * k);
                     const uint q1 = u16_at(block + 4 + 4 * k);
-                    const uint2 g0 = iq2xs_grid[q0 & 511u];
-                    const uint2 g1 = iq2xs_grid[q1 & 511u];
+                    const uint4 g0 = iq2xs_grid_h[q0 & 511u];
+                    const uint4 g1 = iq2xs_grid_h[q1 & 511u];
                     const uint s0 = iq2_signs(q0 >> 9);
                     const uint s1 = iq2_signs(q1 >> 9);
                     const uint s = (block[66 + k / 2] >> (4 * (k % 2))) & 15u;
-                    const float part = dot(flip4(x0, s0), bytes4(g0.x)) + dot(flip4(x1, s0 >> 4), bytes4(g0.y))
-                                     + dot(flip4(x2, s1), bytes4(g1.x)) + dot(flip4(x3, s1 >> 4), bytes4(g1.y));
+                    const float part = dot(flip4(x0, s0), halves4(g0.xy)) + dot(flip4(x1, s0 >> 4), halves4(g0.zw))
+                                     + dot(flip4(x2, s1), halves4(g1.xy)) + dot(flip4(x3, s1 >> 4), halves4(g1.zw));
                     sum[i] += half_even(block) * (0.5f + float(s)) * part;
                 }
             }

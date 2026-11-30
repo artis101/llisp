@@ -936,6 +936,49 @@ fn the_kernel_tables_are_ggml_s() {
     assert_eq!(words, tables::IQ3XXS_GRID);
 }
 
+/// The value of the IEEE half `bits`, for a normal number or zero.
+#[cfg(target_os = "macos")]
+fn half_value(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 31);
+    let mantissa = f32::from(bits & 0x3ff);
+    if exponent == 0 {
+        assert_eq!(mantissa, 0.0, "a subnormal half");
+        return 0.0;
+    }
+    assert!(exponent < 31, "an infinite or NaN half");
+    sign * (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15)
+}
+
+/// The grids the IQ1_S and IQ2 matvecs read as halves hold exactly the
+/// values of quant::tables.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_half_grids_hold_the_tables_values() {
+    use quant::tables;
+    for (format, grid, signed) in [
+        (Format::Iq2Xxs, &tables::IQ2XXS_GRID[..], false),
+        (Format::Iq2Xs, &tables::IQ2XS_GRID[..], false),
+        (Format::Iq2S, &tables::IQ2S_GRID[..], false),
+        (Format::Iq1S, &tables::IQ1S_GRID[..], true),
+    ] {
+        let (_, entries) = half_grid(format).unwrap();
+        assert_eq!(entries.len(), grid.len());
+        for (words, &entry) in entries.iter().zip(grid) {
+            for j in 0..8 {
+                let half = (words[j / 2] >> (16 * (j % 2))) as u16;
+                let byte = (entry >> (8 * j)) as u8;
+                let want = if signed {
+                    f32::from(byte as i8)
+                } else {
+                    f32::from(byte)
+                };
+                assert_eq!(half_value(half), want, "{}", format.name());
+            }
+        }
+    }
+}
+
 /// The numbers of a generated table, `... name[n] = { ... };`, in order.
 fn table_words(source: &str) -> Vec<u64> {
     let body = &source[source.find("= {").unwrap() + 3..source.rfind("};").unwrap()];
