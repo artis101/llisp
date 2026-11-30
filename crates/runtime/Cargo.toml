@@ -4,6 +4,12 @@ description = "The project's own edge runtime: the reference engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Examples and tests read files from the repository, outside the crate.
+exclude = ["examples/", "tests/"]
 
 [dependencies]
 llisp-core.workspace = true

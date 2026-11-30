@@ -4,6 +4,10 @@ description = "Capabilities that ship with the shell but stay out of its core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 llisp-core.workspace = true

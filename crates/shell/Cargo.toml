@@ -4,6 +4,13 @@ description = "The shell: one process that is the agent harness for an edge devi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+# The tests read the repository's config, outside the crate.
+exclude = ["tests/"]
 
 [[bin]]
 name = "llisp"

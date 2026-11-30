@@ -4,6 +4,10 @@ description = "Channels: the sources information arrives from"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 llisp-core.workspace = true

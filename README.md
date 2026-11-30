@@ -1,6 +1,6 @@
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-  <img src="docs/logo.svg" alt="LLisp" width="240">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/artis101/llisp/main/docs/logo-dark.svg">
+  <img src="https://raw.githubusercontent.com/artis101/llisp/main/docs/logo.svg" alt="LLisp" width="240">
 </picture>
 
 # LLisp
@@ -11,7 +11,7 @@ primitives, and the shell is the live image that keeps state.
 
 Agents never get a command line. They get typed capabilities with declared
 effects, and the shell decides what each run may touch. The full design is in
-[the spec](docs/llisp%20—%20spec.md).
+[the spec](https://github.com/artis101/llisp/blob/main/docs/llisp%20—%20spec.md).
 
 ## What works today
 

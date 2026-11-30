@@ -25,7 +25,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "llisp"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-audit",
  "llisp-caps",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-audit"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
  "serde",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-caps"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
  "serde",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-channels"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-caps",
  "llisp-core",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-core"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-engine"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
  "serde",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-eval"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-engine",
  "llisp-runtime",
@@ -98,14 +98,14 @@ dependencies = [
 
 [[package]]
 name = "llisp-media"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
 ]
 
 [[package]]
 name = "llisp-plugins"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-caps",
  "llisp-core",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-queue"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
  "serde",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "llisp-runtime"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "llisp-core",
  "llisp-engine",
