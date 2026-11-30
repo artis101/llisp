@@ -23,10 +23,10 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLMathFloatingPointFunctions,
-    MTLMathMode, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary,
+    MTLMathFloatingPointFunctions, MTLMathMode, MTLResourceOptions, MTLSize,
 };
 
 use crate::quant::Format;
@@ -619,15 +619,15 @@ impl Gpu {
             .queue
             .commandBuffer()
             .ok_or_else(|| failed("batch", "no command buffer"))?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or_else(|| failed("batch", "no encoder"))?;
+        let encoder = new_encoder(&command).ok_or_else(|| failed("batch", "no encoder"))?;
         Ok(Batch {
             gpu: self,
             command,
             encoder,
             half: false,
             started: std::time::Instant::now(),
+            uses: Vec::new(),
+            opaque: false,
         })
     }
 }
@@ -640,6 +640,10 @@ pub struct Batch<'g> {
     half: bool,
     /// When collecting began, for the profile.
     started: std::time::Instant,
+    /// What the kernel runs since the last barrier used, when it is known.
+    uses: Vec<Use>,
+    /// Whether one of them was a kernel that could use anything.
+    opaque: bool,
 }
 
 impl Batch<'_> {
@@ -781,6 +785,17 @@ impl Batch<'_> {
             Some(c) => (c.table.0, c.scales),
             None => (&gpu.zero, (&gpu.one, 0)),
         };
+        let whole = |b: &ProtocolObject<dyn MTLBuffer>| (address(b), 0, usize::MAX);
+        let f32s = size_of::<f32>();
+        self.reads_writes(
+            &[
+                (address(&x.0.raw), x.1 * f32s, last_x * f32s),
+                whole(matrix.raw()),
+                whole(&ids.raw),
+                whole(&scales.0.raw),
+            ],
+            &[(address(&y.0.raw), y.1 * f32s, last_y * f32s)],
+        );
         self.encoder
             .setComputePipelineState(tiles.unwrap_or(pipeline));
         // SAFETY: the buffers are alive until the batch has run (the
@@ -844,6 +859,7 @@ impl Batch<'_> {
         grid: Grid,
         spread: (usize, usize),
     ) {
+        self.anything();
         let pipeline = &self.gpu.other[kernel];
         let (depth, step) = (spread.0, spread.1 as u32);
         self.encoder.setComputePipelineState(pipeline);
@@ -879,9 +895,20 @@ impl Batch<'_> {
             depth,
         };
         match grid {
+            // `control_down` takes DOWN_THREADS to a row.
+            Grid::Groups(groups) if kernel == "control_down" => self
+                .encoder
+                .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(8 * LANES)),
             Grid::Groups(groups) => self
                 .encoder
                 .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(LANES)),
+            // `depth_mix` takes as many threads as it can, a multiple of
+            // 256 up to MIX_THREADS.
+            Grid::Wide { groups, .. } if kernel == "depth_mix" => {
+                let most = pipeline.maxTotalThreadsPerThreadgroup().min(1024) / 256 * 256;
+                self.encoder
+                    .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(most.max(256)))
+            }
             Grid::Wide { groups, threads } => self
                 .encoder
                 .dispatchThreadgroups_threadsPerThreadgroup(deep(groups), size(threads)),
@@ -897,6 +924,12 @@ impl Batch<'_> {
                 );
             }
             Grid::Threads(threads) => {
+                // `control` takes CONTROL_SPLIT threads to a value.
+                let threads = if kernel == "control" {
+                    4 * threads
+                } else {
+                    threads
+                };
                 let width = pipeline.threadExecutionWidth();
                 self.encoder.dispatchThreads_threadsPerThreadgroup(
                     deep(threads.div_ceil(width) * width),
@@ -914,6 +947,7 @@ impl Batch<'_> {
         params: (NonNull<c_void>, usize),
         threads: usize,
     ) {
+        self.anything();
         let pipeline = &self.gpu.other[kernel];
         self.encoder.setComputePipelineState(pipeline);
         // SAFETY: as in `matvec`.
@@ -1008,9 +1042,11 @@ impl Batch<'_> {
         self.command.waitUntilCompleted();
         note(profile, what, device_seconds(&self.command));
         let command = self.gpu.queue.commandBuffer().expect("a command buffer");
-        let encoder = command.computeCommandEncoder().expect("an encoder");
+        let encoder = new_encoder(&command).expect("an encoder");
         self.command = command;
         self.encoder = encoder;
+        self.uses.clear();
+        self.opaque = false;
     }
 
     /// Runs everything collected, in order, and waits for it.
@@ -1034,6 +1070,77 @@ impl Batch<'_> {
             return Err(failed("run", why));
         }
         Ok(())
+    }
+}
+
+/// A compute encoder whose kernel runs may overlap: the batch puts a
+/// barrier between two runs only where the second could see what the
+/// first does (see `Batch::reads_writes`).
+fn new_encoder(
+    command: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
+    command.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+}
+
+/// Bytes `start..end` of the buffer at `buffer`, read or written by a
+/// kernel run since the last barrier.
+struct Use {
+    buffer: usize,
+    start: usize,
+    end: usize,
+    written: bool,
+}
+
+fn address(buffer: &ProtocolObject<dyn MTLBuffer>) -> usize {
+    (buffer as *const ProtocolObject<dyn MTLBuffer>).cast::<()>() as usize
+}
+
+impl Batch<'_> {
+    fn barrier(&mut self) {
+        self.encoder
+            .memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        self.uses.clear();
+        self.opaque = false;
+    }
+
+    /// Before a product, which reads `reads` and writes `writes` (buffer,
+    /// first byte, end): a barrier if a run since the last one wrote
+    /// what it reads or used what it writes, so that products of one input
+    /// into different outputs, as a layer's projections are, run side by
+    /// side.
+    fn reads_writes(&mut self, reads: &[(usize, usize, usize)], writes: &[(usize, usize, usize)]) {
+        let meets = |(buffer, start, end): (usize, usize, usize), u: &Use| {
+            buffer == u.buffer && start < u.end && u.start < end
+        };
+        let conflict = self.opaque
+            || self.uses.iter().any(|u| {
+                writes.iter().any(|&w| meets(w, u))
+                    || (u.written && reads.iter().any(|&r| meets(r, u)))
+            });
+        if conflict {
+            self.barrier();
+        }
+        let uses = reads
+            .iter()
+            .map(|&r| (r, false))
+            .chain(writes.iter().map(|&w| (w, true)));
+        for ((buffer, start, end), written) in uses {
+            self.uses.push(Use {
+                buffer,
+                start,
+                end,
+                written,
+            });
+        }
+    }
+
+    /// Before any other kernel, whose reads and writes the batch does not
+    /// know: a barrier on each side of it.
+    fn anything(&mut self) {
+        if self.opaque || !self.uses.is_empty() {
+            self.barrier();
+        }
+        self.opaque = true;
     }
 }
 

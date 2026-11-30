@@ -163,6 +163,15 @@ struct MixParams {
     float eps;
 };
 
+// gpu.rs gives it as many threads as it can, a multiple of 256 up to
+// MIX_THREADS. Each 256 of them work as one threadgroup of 256 would, on
+// their own share of the states: the first 256 find the norm as
+// `norm_wide` does with its eight SIMD groups, and each quarter adds up
+// the products of states q, q + 4, ... (q its quarter) in the order 256
+// threads add them; the output is spread over all of them.
+#define MIX_THREADS 1024
+#define MIX_PART 256
+
 kernel void depth_mix(device float *m [[buffer(0)]],
                       device const float *c [[buffer(1)]],
                       constant MixParams &p [[buffer(4)]],
@@ -170,40 +179,45 @@ kernel void depth_mix(device float *m [[buffer(0)]],
                       uint3 group [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       ushort lane [[thread_index_in_simdgroup]],
-                      ushort sg [[simdgroup_index_in_threadgroup]],
                       ushort groups [[simdgroups_per_threadgroup]]) {
-    threadgroup float part[8 * WIDE_GROUPS];
+    threadgroup float part[8 * (MIX_PART / LANES)];
+    threadgroup float norms[MIX_PART / LANES];
     POSITION(group.z)
     const uint threads = uint(groups) * LANES;
+    const uint quarters = threads / MIX_PART;
+    const uint quarter = tid / MIX_PART;
+    const uint t = tid % MIX_PART;
+    const uint sg = t / LANES;
     const uint q = group.x;
     device const float *query = c + p.query + q * p.e;
     // The last state's norm, added up as `norm_wide` adds it.
     const uint last = p.states - 1;
-    float square = 0.0f;
-    for (uint i = tid; i < p.e; i += threads) {
-        const float v = m[p.state[last] + i];
-        square += v * v;
-    }
-    const float squares = simd_sum(square);
-    if (lane == 0) {
-        part[sg] = squares;
+    if (quarter == 0) {
+        float square = 0.0f;
+        for (uint i = t; i < p.e; i += MIX_PART) {
+            const float v = m[p.state[last] + i];
+            square += v * v;
+        }
+        const float squares = simd_sum(square);
+        if (lane == 0) {
+            norms[sg] = squares;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float whole = 0.0f;
-    for (uint g = 0; g < groups; g++) {
-        whole += part[g];
+    for (uint g = 0; g < MIX_PART / LANES; g++) {
+        whole += norms[g];
     }
     const float norm = 1.0f / sqrt(whole / float(p.e) + p.eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 0; s < p.states; s++) {
+    for (uint s = quarter; s < p.states; s += quarters) {
         const float by = s == last ? norm : 1.0f;
         float sum = 0.0f;
-        for (uint i = tid; i < p.e; i += threads) {
+        for (uint i = t; i < p.e; i += MIX_PART) {
             sum += (m[p.state[s] + i] * by) * query[i];
         }
         const float mine = simd_sum(sum);
         if (lane == 0) {
-            part[s * WIDE_GROUPS + sg] = mine;
+            part[s * (MIX_PART / LANES) + sg] = mine;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -212,8 +226,8 @@ kernel void depth_mix(device float *m [[buffer(0)]],
     float top = -INFINITY;
     for (uint s = 0; s < p.states; s++) {
         float sum = 0.0f;
-        for (uint g = 0; g < groups; g++) {
-            sum += part[s * WIDE_GROUPS + g];
+        for (uint g = 0; g < MIX_PART / LANES; g++) {
+            sum += part[s * (MIX_PART / LANES) + g];
         }
         score[s] = sum * scale;
         top = max(top, score[s]);
@@ -235,7 +249,7 @@ kernel void depth_mix(device float *m [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------
-// The loop's gate. One thread per value.
+// The loop's gate. Four threads per value (see below).
 //
 // out = (cur - tanh(FORGET g) * cur) + tanh(GAIN g) * message
 //
@@ -274,6 +288,16 @@ struct DownParams {
 };
 
 #define NORM_GROUPS 8
+#define DOWN_TERMS 64
+
+// A row takes a threadgroup of NORM_GROUPS SIMD groups (gpu.rs dispatches
+// it so: DOWN_THREADS), which is how `norm_wide` lays out its threads, so
+// each norm is added up exactly as there. The row's product is the plain
+// floats' kernel's: lane l of a SIMD group adds up, one after another,
+// the terms of runs l * 8, l * 8 + 256, ...; here the eight SIMD groups
+// find those terms side by side, run k by group k % 8, and the first
+// adds them up in that same order.
+#define DOWN_THREADS (NORM_GROUPS * LANES)
 
 kernel void control_down(device float *m [[buffer(0)]],
                          device const float *c [[buffer(1)]],
@@ -281,78 +305,145 @@ kernel void control_down(device float *m [[buffer(0)]],
                          constant DownParams &p [[buffer(4)]],
                          constant Spread &sp [[buffer(5)]],
                          uint3 group [[threadgroup_position_in_grid]],
-                         ushort lane [[thread_index_in_simdgroup]]) {
+                         uint tid [[thread_index_in_threadgroup]],
+                         ushort lane [[thread_index_in_simdgroup]],
+                         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float part[2 * NORM_GROUPS];
+    threadgroup float terms[DOWN_TERMS * LANES];
     const uint row = group.x;
     device const float *w = c + p.weight + ulong(row) * 2 * p.e;
     device const ushort *w16 = n + p.weight + ulong(row) * 2 * p.e;
+    const uint wide = 2 * p.e;
+    const uint runs = (wide + LANES * 8 - 1) / (LANES * 8);
     for (uint b = 0; b < p.batch; b++) {
         device float *mine = m + ulong(b) * sp.step;
+        device const float *cur = mine + p.cur;
+        device const float *message = mine + p.message;
+        float squares[2] = {0.0f, 0.0f};
+        for (uint i = tid; i < p.e; i += DOWN_THREADS) {
+            const float a = cur[i];
+            const float v = message[i];
+            squares[0] += a * a;
+            squares[1] += v * v;
+        }
+        const float s0 = simd_sum(squares[0]);
+        const float s1 = simd_sum(squares[1]);
+        if (lane == 0) {
+            part[sg] = s0;
+            part[NORM_GROUPS + sg] = s1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         float scale[2];
         for (uint half_of = 0; half_of < 2; half_of++) {
-            device const float *src = mine + (half_of == 0 ? p.cur : p.message);
             float total = 0.0f;
             for (uint g = 0; g < NORM_GROUPS; g++) {
-                float sum = 0.0f;
-                for (uint i = g * LANES + lane; i < p.e; i += NORM_GROUPS * LANES) {
-                    const float v = src[i];
-                    sum += v * v;
-                }
-                total += simd_sum(sum);
+                total += part[half_of * NORM_GROUPS + g];
             }
             scale[half_of] = 1.0f / sqrt(total / float(p.e) + p.eps);
         }
         float sum = 0.0f;
-        for (uint i = lane * 8; i + 8 <= 2 * p.e; i += LANES * 8) {
-            const bool first = i < p.e;
-            device const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
-            const float by = first ? scale[0] : scale[1];
-            float4 lo, hi;
-            x8(x, lo, hi);
-            float4 w_lo, w_hi;
-            if (p.narrow != 0) {
-                w_lo = widened4(w16 + i);
-                w_hi = widened4(w16 + i + 4);
-            } else {
-                w_lo = float4(*(device const packed_float4 *)(w + i));
-                w_hi = float4(*(device const packed_float4 *)(w + i + 4));
+        for (uint k0 = 0; k0 < runs; k0 += DOWN_TERMS) {
+            const uint k1 = min(k0 + DOWN_TERMS, runs);
+            for (uint k = k0 + sg; k < k1; k += NORM_GROUPS) {
+                const uint i = lane * 8 + k * LANES * 8;
+                if (i + 8 <= wide) {
+                    const bool first = i < p.e;
+                    device const float *x = first ? cur + i : message + (i - p.e);
+                    const float by = first ? scale[0] : scale[1];
+                    float4 lo, hi;
+                    x8(x, lo, hi);
+                    float4 w_lo, w_hi;
+                    if (p.narrow != 0) {
+                        w_lo = widened4(w16 + i);
+                        w_hi = widened4(w16 + i + 4);
+                    } else {
+                        w_lo = float4(*(device const packed_float4 *)(w + i));
+                        w_hi = float4(*(device const packed_float4 *)(w + i + 4));
+                    }
+                    terms[(k - k0) * LANES + lane] = dot(lo * by, w_lo) + dot(hi * by, w_hi);
+                }
             }
-            sum += dot(lo * by, w_lo) + dot(hi * by, w_hi);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                for (uint k = k0; k < k1; k++) {
+                    if (lane * 8 + k * LANES * 8 + 8 <= wide) {
+                        sum += terms[(k - k0) * LANES + lane];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        const float total = simd_sum(sum);
-        if (lane == 0) {
-            mine[p.dst + row] = total;
+        if (sg == 0) {
+            const float total = simd_sum(sum);
+            if (lane == 0) {
+                mine[p.dst + row] = total;
+            }
         }
     }
 }
+
+// Four threads take each value (gpu.rs dispatches four times the
+// threads asked for: CONTROL_SPLIT), each a quarter of the value's rows of
+// gain and forget, so that a SIMD group reads eight whole rows one after
+// another, and the four quarters are added up across the four lanes.
+#define CONTROL_SPLIT 4
 
 kernel void control(device float *m [[buffer(0)]],
                     device const float *c [[buffer(1)]],
                     device const ushort *n [[buffer(2)]],
                     constant ControlParams &p [[buffer(4)]],
                     constant Spread &sp [[buffer(5)]],
-                    uint3 at [[thread_position_in_grid]]) {
-    const uint i = at.x;
+                    uint3 at [[thread_position_in_grid]],
+                    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint i = at.x / CONTROL_SPLIT;
+    const uint quarter = at.x % CONTROL_SPLIT;
+    // A whole group of four leaves together, before the lanes are added.
     if (i >= p.e) {
         return;
     }
     POSITION(at.z)
+    const uint chunk = p.rank / CONTROL_SPLIT;
+    const uint from = quarter * chunk;
+    // The last quarter also takes what does not divide evenly.
+    const uint to = quarter + 1 == CONTROL_SPLIT ? p.rank : from + chunk;
     float gain = 0.0f;
     float forget = 0.0f;
+    device const float *g = m + p.g;
     if (p.narrow != 0) {
-        for (uint r = 0; r < p.rank; r++) {
-            const float g = m[p.g + r];
-            gain += widened(n[p.gain + i * p.rank + r]) * g;
-            forget += widened(n[p.forget + i * p.rank + r]) * g;
+        device const ushort *gr = n + p.gain + ulong(i) * p.rank;
+        device const ushort *fr = n + p.forget + ulong(i) * p.rank;
+        uint r = from;
+        for (; r + 4 <= to; r += 4) {
+            const float4 gv = float4(*(device const packed_float4 *)(g + r));
+            gain += dot(widened4(gr + r), gv);
+            forget += dot(widened4(fr + r), gv);
+        }
+        for (; r < to; r++) {
+            gain += widened(gr[r]) * g[r];
+            forget += widened(fr[r]) * g[r];
         }
     } else {
-        for (uint r = 0; r < p.rank; r++) {
-            const float g = m[p.g + r];
-            gain += c[p.gain + i * p.rank + r] * g;
-            forget += c[p.forget + i * p.rank + r] * g;
+        device const float *gr = c + p.gain + ulong(i) * p.rank;
+        device const float *fr = c + p.forget + ulong(i) * p.rank;
+        uint r = from;
+        for (; r + 4 <= to; r += 4) {
+            const float4 gv = float4(*(device const packed_float4 *)(g + r));
+            gain += dot(float4(*(device const packed_float4 *)(gr + r)), gv);
+            forget += dot(float4(*(device const packed_float4 *)(fr + r)), gv);
+        }
+        for (; r < to; r++) {
+            gain += gr[r] * g[r];
+            forget += fr[r] * g[r];
         }
     }
-    const float cur = m[p.cur + i];
-    m[p.dst + i] = (cur - tanh(forget) * cur) + tanh(gain) * m[p.message + i];
+    gain += simd_shuffle_xor(gain, 1);
+    forget += simd_shuffle_xor(forget, 1);
+    gain += simd_shuffle_xor(gain, 2);
+    forget += simd_shuffle_xor(forget, 2);
+    if (quarter == 0) {
+        const float cur = m[p.cur + i];
+        m[p.dst + i] = (cur - tanh(forget) * cur) + tanh(gain) * m[p.message + i];
+    }
 }
 
 // ---------------------------------------------------------------------

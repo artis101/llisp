@@ -8,7 +8,9 @@
 //! are real experts from the model at LLISP_MODEL when it is set, generated
 //! blocks otherwise. Formats named (as ggml names them) limit it to those. Prints the time of one batch (commit and wait
 //! included, smallest and median), the time of eight products inside a
-//! batch of ten times eight (its smallest and median over ten), and the weight bytes
+//! batch of ten times eight (its median over ten), the time eight
+//! products add to a batch (what fifty times eight take beyond ten times
+//! eight, over forty: the batch's own cost gone), and the weight bytes
 //! read per second at each, and the median time of a batch of eight
 //! one-row products, which is about what any batch costs.
 //!
@@ -17,11 +19,13 @@
 //! LLISP_BENCH_CHECK set, it also checks that the job table gives exactly
 //! what the eight plain products give, at several row counts.
 //!
-//! Then the attention formats (Q4_K, Q5_K, Q6_K, IQ3_XXS) at the attention
-//! projections' shapes, one product to a batch and ten to a batch, and the
-//! whole output head (200,058 rows of 2304) as one product to a batch: in
-//! Q4_K as the file stores it, and as halves, decoded from those same
-//! bytes, the way the engine keeps it now. Format names limit these too;
+//! Then the attention formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ3_XXS) at the
+//! attention projections' shapes: one product to a batch, and the time a
+//! product adds to a batch (a hundred to a batch against ten, each a
+//! different copy of the matrix, so that none is read from the cache);
+//! and the whole output head (200,058 rows of 2304) as one product to a
+//! batch: in Q4_K as the file stores it, and as halves, decoded from
+//! those same bytes, the way the engine keeps it now. Format names limit these too;
 //! name `head` for the output head alone.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -395,14 +399,15 @@ mod bench {
             empty[runs / 2]
         );
         println!(
-            "{:<8} {:>9} {:>10} {:>10} {:>9} {:>10} {:>10} {:>9} {:>9}  weights",
+            "{:<8} {:>9} {:>10} {:>10} {:>9} {:>10} {:>9} {:>10} {:>9} {:>9}  weights",
             "format",
             "MB/batch",
             "min ms",
             "median ms",
             "GB/s",
-            "10x min",
             "10x median",
+            "GB/s",
+            "each ms",
             "GB/s",
             "1-row ms"
         );
@@ -440,6 +445,21 @@ mod bench {
                 LONG,
                 runs.div_ceil(4),
             );
+            // What a batch of eight products costs on its own: what five
+            // times as many more in a batch add, the batch's fixed cost
+            // gone.
+            let longer = time(
+                &gpu,
+                format,
+                &w,
+                bytes,
+                (ROWS, cols),
+                &x,
+                &y,
+                5 * LONG,
+                runs.div_ceil(4),
+            );
+            let each = (longer[longer.len() / 2] - long[long.len() / 2]) / (4 * LONG) as f64;
             let total = (PRODUCTS * bytes) as f64;
             let amortized = long[long.len() / 2] / LONG as f64;
             // Eight products of one row: what a batch costs with next to
@@ -449,15 +469,16 @@ mod bench {
                 same_through_jobs(&gpu, format, &w, bytes, cols, &x);
             }
             println!(
-                "{:<8} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.4} {:>10.4} {:>9.1} {:>9.3}  {from}",
+                "{:<8} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.4} {:>9.1} {:>10.4} {:>9.1} {:>9.3}  {from}",
                 format.name(),
                 total / 1e6,
                 one[0],
                 one[runs / 2],
                 total / one[runs / 2] / 1e6,
-                long[0] / LONG as f64,
                 amortized,
                 total / amortized / 1e6,
+                each,
+                total / each / 1e6,
                 tiny[runs / 2],
             );
         }
@@ -465,7 +486,13 @@ mod bench {
         head(&gpu, model.as_ref(), runs, only);
     }
 
-    const MATRIX_FORMATS: [Format; 4] = [Format::Q4K, Format::Q5K, Format::Q6K, Format::Iq3Xxs];
+    const MATRIX_FORMATS: [Format; 5] = [
+        Format::Q8_0,
+        Format::Q4K,
+        Format::Q5K,
+        Format::Q6K,
+        Format::Iq3Xxs,
+    ];
 
     /// The attention projections' (rows, cols): q and gate, k and v,
     /// output, rel.
@@ -504,9 +531,13 @@ mod bench {
         for _ in 0..runs {
             let start = Instant::now();
             let mut batch = gpu.batch().unwrap();
-            for _ in 0..repeat {
+            for copy in 0..repeat {
+                // A different copy of the matrix each time, as the engine
+                // never reads one matrix twice in a row: one the cache
+                // still holds would read faster than memory.
+                let at = copy % LONG * rows * format.row_bytes(cols);
                 batch
-                    .matvec(format, w, 0, rows, cols, 1.0, (x, 0), (y, 0))
+                    .matvec(format, w, at, rows, cols, 1.0, (x, 0), (y, 0))
                     .unwrap();
             }
             batch.run().unwrap();
@@ -522,7 +553,7 @@ mod bench {
     fn matrices(gpu: &Gpu, model: Option<&Gguf>, runs: usize, only: &[String]) {
         println!(
             "{:<8} {:>12} {:>9} {:>10} {:>10} {:>9} {:>10} {:>9}  weights",
-            "format", "rows x cols", "MB", "min ms", "median ms", "GB/s", "in 10x ms", "GB/s"
+            "format", "rows x cols", "MB", "min ms", "median ms", "GB/s", "each ms", "GB/s"
         );
         for format in MATRIX_FORMATS {
             if !only.is_empty() && !only.iter().any(|name| name == format.name()) {
@@ -549,7 +580,7 @@ mod bench {
                     }
                     _ => (generated(format, bytes), format!("generated, {kind} shape")),
                 };
-                let w = gpu.weights_from(&weights).unwrap();
+                let w = gpu.weights_from(&weights.repeat(LONG)).unwrap();
                 drop(weights);
                 let mut x = gpu.floats(cols).unwrap();
                 x.set(&input(cols));
@@ -566,10 +597,23 @@ mod bench {
                     LONG,
                     runs.div_ceil(4),
                 );
-                let amortized = long[long.len() / 2] / LONG as f64;
+                // A product's own time: what ten times as many more
+                // products in a batch add, the batch's fixed cost gone.
+                let longer = time_plain(
+                    gpu,
+                    format,
+                    &w,
+                    (rows, cols),
+                    &x,
+                    &y,
+                    10 * LONG,
+                    runs.div_ceil(4),
+                );
+                let amortized =
+                    (longer[longer.len() / 2] - long[long.len() / 2]) / (9 * LONG) as f64;
                 let total = bytes as f64;
                 println!(
-                    "{:<8} {:>12} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.3} {:>9.1}  {from}",
+                    "{:<8} {:>12} {:>9.2} {:>10.3} {:>10.3} {:>9.1} {:>10.4} {:>9.1}  {from}",
                     format.name(),
                     format!("{rows}x{cols}"),
                     total / 1e6,

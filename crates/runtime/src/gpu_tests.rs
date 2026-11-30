@@ -745,6 +745,118 @@ fn real_matrix_weights_match_the_decoder() {
     }
 }
 
+/// Experts through a job table, as the engine sends a batch's experts,
+/// against one plain product for each (position, slot): the same bits.
+/// Three positions of two slots each over three experts, so that a job
+/// has entries from more than one position, and row counts that leave
+/// the last span of rows short.
+#[cfg(target_os = "macos")]
+#[test]
+fn experts_through_a_job_table_are_plain_products() {
+    let Some(gpu) = device() else {
+        return;
+    };
+    const EXPERTS: usize = 3;
+    const POSITIONS: usize = 3;
+    const USED: usize = 2;
+    // Each position's two experts, and each expert's factor.
+    let chose: [[usize; USED]; POSITIONS] = [[0, 2], [1, 0], [2, 1]];
+    let factors = [1.0f32, 0.5, 2.0];
+    for format in EXPERT_FORMATS {
+        if !kernel_for(&gpu, format) {
+            continue;
+        }
+        let cols = model_cols(format);
+        for rows in [1, 2, 3, 4, 5, 7, 9, 37] {
+            let expert_bytes = rows * format.row_bytes(cols);
+            let mut bytes = blocks(format, EXPERTS * rows, cols, rows as u64);
+            bytes.truncate(EXPERTS * expert_bytes);
+            let w = gpu.weights_from(&bytes).unwrap();
+            // The job table: one job per expert, its (position, slot)
+            // entries in position order.
+            let lists = 1 + 3 * EXPERTS;
+            let mut words = vec![EXPERTS as u32];
+            let mut entries = Vec::new();
+            for expert in 0..EXPERTS {
+                let mine: Vec<u32> = (0..POSITIONS * USED)
+                    .filter(|&e| chose[e / USED][e % USED] == expert)
+                    .map(|e| e as u32)
+                    .collect();
+                words.extend([
+                    expert as u32,
+                    mine.len() as u32,
+                    (lists + entries.len()) as u32,
+                ]);
+                entries.extend(mine);
+            }
+            words.extend(entries);
+            let mut table = gpu.floats(words.len()).unwrap();
+            for (to, from) in table.get_mut().iter_mut().zip(&words) {
+                *to = f32::from_bits(*from);
+            }
+            let mut scales = gpu.floats(EXPERTS).unwrap();
+            scales.set(&factors);
+            let mut x = gpu.floats(POSITIONS * USED * cols).unwrap();
+            x.set(&inputs(POSITIONS * USED * cols, 3));
+            let mut jobs = gpu.floats(POSITIONS * USED * rows + 1).unwrap();
+            let mut plain = gpu.floats(POSITIONS * USED * rows + 1).unwrap();
+            jobs.get_mut().fill(f32::NAN);
+            plain.get_mut().fill(f32::NAN);
+            let shape = Shape {
+                batch: POSITIONS,
+                x_step: USED * cols,
+                y_step: USED * rows,
+                tiled: false,
+                row_stride: 0,
+                fan: (1, 0),
+                chosen: Some(Chosen {
+                    used: USED,
+                    x_stride: cols,
+                    expert_bytes,
+                    experts: EXPERTS,
+                    table: (&table, 0, EXPERTS),
+                    scales: (&scales, 0),
+                }),
+            };
+            let mut batch = gpu.batch().unwrap();
+            batch
+                .products(
+                    format,
+                    (&w, 0),
+                    rows,
+                    cols,
+                    1.0,
+                    (&x, 0),
+                    (&jobs, 0),
+                    &shape,
+                )
+                .unwrap();
+            for entry in 0..POSITIONS * USED {
+                let expert = chose[entry / USED][entry % USED];
+                batch
+                    .matvec(
+                        format,
+                        &w,
+                        expert * expert_bytes,
+                        rows,
+                        cols,
+                        factors[expert],
+                        (&x, entry * cols),
+                        (&plain, entry * rows),
+                    )
+                    .unwrap();
+            }
+            batch.run().unwrap();
+            let (a, b) = (jobs.get(), plain.get());
+            assert!(
+                a.iter().zip(b).all(|(p, q)| p.to_bits() == q.to_bits()),
+                "{}: {rows} rows differ through a job table",
+                format.name()
+            );
+        }
+    }
+}
+
 #[test]
 fn every_expert_format_has_a_kernel() {
     let Some(gpu) = device() else {
