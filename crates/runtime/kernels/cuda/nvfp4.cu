@@ -2,19 +2,15 @@
 // four runs of sixteen weights, run s scaled by the UE4M3 byte d[s] and
 // coded in the eight bytes qs[8s ..], byte j's low nibble weight j of the
 // run and its high nibble weight j + 8. A weight is kvalues_fp4[code] *
-// ue4m3_half(d[s]). Needs fp4.cuh.
+// ue4m3_half(d[s]). Needs fp4.cuh and tables.cuh.
 //
 // Eight lanes share a block, lane k of them half a run: run k / 2, bytes
 // 4 (k % 2) to 4 (k % 2) + 3, read as one word. After ggml's
 // kernel_mul_mv_nvfp4_f32 (ggml-metal, MIT).
 
-// Half of what a UE4M3 byte stands for, with ggml's quirks: 0x00 and 0x7f
-// are zero, the top bit is ignored, and so 0xff is 240.
+// What a scale byte stands for is read from ue4m3_halves in tables.cuh.
 static __device__ __forceinline__ float ue4m3_half(uint b) {
-    const uint e = (b >> 3) & 15u;
-    const uint m = b & 7u;
-    const float value = e == 0 ? (float)m * (1.0f / 1024.0f) : __uint_as_float(((e + 119u) << 23) | (m << 20));
-    return (b == 0u || b == 0x7fu) ? 0.0f : value;
+    return __uint_as_float(ue4m3_halves[b]);
 }
 
 #ifndef NVFP4_ROWS

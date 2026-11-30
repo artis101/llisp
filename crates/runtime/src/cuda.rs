@@ -112,7 +112,7 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Bf16, include_str!("../kernels/cuda/bf16.cu"), "matvec_bf16").align(2).tiled(),
     // MATVEC-KERNELS: one line per format, added with its kernel.
     Matvec::new(Format::Q2_0, include_str!("../kernels/cuda/q2_0.cu"), "matvec_q2_0").align(2).rows(4).tiled(),
-    Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(FP4).align(4).rows(4).tiled(),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(concat!(include_str!("../kernels/cuda/fp4.cuh"), include_str!("../kernels/cuda/tables.cuh"))).align(4).rows(4).tiled(),
     Matvec::new(Format::Mxfp4, include_str!("../kernels/cuda/mxfp4.cu"), "matvec_mxfp4").prelude(FP4).rows(4).tiled(),
     Matvec::new(Format::Iq1S, include_str!("../kernels/cuda/iq1_s.cu"), "matvec_iq1_s").prelude(include_str!("../kernels/cuda/iq1_s_grid.cuh")).align(2).rows(4).tiled(),
     Matvec::new(Format::Iq2Xxs, include_str!("../kernels/cuda/iq2_xxs.cu"), "matvec_iq2_xxs").prelude(include_str!("../kernels/cuda/iq2_xxs_grid.cuh")).align(2).rows(4).tiled(),
