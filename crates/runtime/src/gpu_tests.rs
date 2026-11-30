@@ -1020,6 +1020,11 @@ fn the_cuda_kernel_tables_are_ggml_s() {
     let words = table_words(include_str!("../kernels/cuda/iq3_xxs_grid.cuh"));
     let want: Vec<u64> = tables::IQ3XXS_GRID.iter().map(|&v| u64::from(v)).collect();
     assert_eq!(words, want);
+    let ue4m3 = table_words(include_str!("../kernels/cuda/tables.cuh"));
+    let want_ue4m3: Vec<u64> = (0..=255u8)
+        .map(|b| u64::from(quant::ue4m3_to_f32_half(b).to_bits()))
+        .collect();
+    assert_eq!(ue4m3, want_ue4m3);
 }
 
 /// Each expert format on real weights from the model at LLISP_MODEL:

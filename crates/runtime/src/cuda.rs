@@ -388,6 +388,7 @@ struct Api {
     program_log_size: unsafe extern "C" fn(Handle, *mut usize) -> c_int,
     program_log: unsafe extern "C" fn(Handle, *mut c_char) -> c_int,
     program_destroy: unsafe extern "C" fn(*mut Handle) -> c_int,
+    nvrtc_version: unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int,
 }
 
 /// Opens the first of `names` there is.
@@ -447,6 +448,7 @@ impl Api {
             program_log_size: symbol!(compiler, "nvrtcGetProgramLogSize"),
             program_log: symbol!(compiler, "nvrtcGetProgramLog"),
             program_destroy: symbol!(compiler, "nvrtcDestroyProgram"),
+            nvrtc_version: symbol!(compiler, "nvrtcVersion"),
         })
     }
 }
@@ -634,7 +636,12 @@ fn compile(context: &Context, source: &str, names: &[&str]) -> Result<Vec<Kernel
     let text = format!("{COMMON}\n{source}");
     let options = [include_path()];
     let cached = ptx_cache().map(|dir| {
-        let mut key = text.clone();
+        let (mut major, mut minor) = (0, 0);
+        // SAFETY: two out-pointers to `c_int`.
+        unsafe {
+            (api.nvrtc_version)(&mut major, &mut minor);
+        }
+        let mut key = format!("{major}.{minor}\0{text}");
         for option in &options {
             key.push('\0');
             key.push_str(option);
