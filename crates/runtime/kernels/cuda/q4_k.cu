@@ -23,8 +23,12 @@ static __device__ __forceinline__ float4 nibbles(uint q) {
     return ubytes4(q & 0x0f0f0f0fu);
 }
 
+#ifndef Q4_K_ROWS
+#define Q4_K_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_q4_k(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(Q4_K_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 144;
     const uint run = lane / 8;
@@ -35,31 +39,42 @@ extern "C" __global__ void matvec_q4_k(MATVEC_ARGS) {
     // the top two on top of the first four bytes.
     const uint pair = 2 * (run % 2);
     const bool packed = run >= 2;
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[Q4_K_ROWS];
+    #pragma unroll
+    for (int i = 0; i < Q4_K_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[Q4_K_ROWS];
+        #pragma unroll
+        for (int i = 0; i < Q4_K_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = 0; b < blocks; b++) {
             const float *xb = x + 256 * b + 64 * run + at;
             const float4 a0 = x4(xb);
             const float4 b0 = x4(xb + 32);
-            const uchar *block = r + b * 144;
-            const uint *words = (const uint *)block;
-            const float2 dm = half_pair(words[0]);
-            const uint lo = u16_at(block + 4 + pair);
-            const uint mid = u16_at(block + 8 + pair);
-            const uint hi = u16_at(block + 12 + pair);
-            const uint s = packed ? (hi & 0x0f0fu) | ((lo & 0xc0c0u) >> 2) : lo & 0x3f3fu;
-            const uint m = packed ? ((hi >> 4) & 0x0f0fu) | ((mid & 0xc0c0u) >> 2) : mid & 0x3f3fu;
-            const uint *q = words + (16 + 32 * run + at) / 4;
-            const uint u0 = q[0];
-            const float sa = dot(a0, nibbles(u0));
-            const float sb = dot(b0, nibbles(u0 >> 4));
             const float4 one = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
             const float ya = dot(a0, one), yb = dot(b0, one);
-            sum += dm.x * (sa * (float)(s & 63u) + sb * (float)(s >> 8))
-                 - dm.y * (ya * (float)(m & 63u) + yb * (float)(m >> 8));
+            #pragma unroll
+            for (int i = 0; i < Q4_K_ROWS; i++) {
+                const uchar *block = r[i] + b * 144;
+                const uint *words = (const uint *)block;
+                const float2 dm = half_pair(words[0]);
+                const uint lo = u16_at(block + 4 + pair);
+                const uint mid = u16_at(block + 8 + pair);
+                const uint hi = u16_at(block + 12 + pair);
+                const uint s = packed ? (hi & 0x0f0fu) | ((lo & 0xc0c0u) >> 2) : lo & 0x3f3fu;
+                const uint m = packed ? ((hi >> 4) & 0x0f0fu) | ((mid & 0xc0c0u) >> 2) : mid & 0x3f3fu;
+                const uint *q = words + (16 + 32 * run + at) / 4;
+                const uint u0 = q[0];
+                const float sa = dot(a0, nibbles(u0));
+                const float sb = dot(b0, nibbles(u0 >> 4));
+                sum[i] += dm.x * (sa * (float)(s & 63u) + sb * (float)(s >> 8))
+                        - dm.y * (ya * (float)(m & 63u) + yb * (float)(m >> 8));
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        write_rows<Q4_K_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

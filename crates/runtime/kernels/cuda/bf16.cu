@@ -9,7 +9,22 @@ extern "C" __global__ void matvec_bf16(MATVEC_ARGS) {
     MATVEC_EACH
         float sum = 0.0f;
         if (p.cols % 4 == 0) {
-            for (uint u = lane; u < p.cols / 4; u += LANES) {
+            // As matvec_f32: four steps' reads at a time.
+            const uint fours = p.cols / 4;
+            uint u = lane;
+            for (; u + 3 * LANES < fours; u += 4 * LANES) {
+                float4 wv[4], xv[4];
+                #pragma unroll
+                for (uint k = 0; k < 4; k++) {
+                    wv[k] = widened4(r + 4 * (u + k * LANES));
+                    xv[k] = x4(x + 4 * (u + k * LANES));
+                }
+                #pragma unroll
+                for (uint k = 0; k < 4; k++) {
+                    sum += dot(wv[k], xv[k]);
+                }
+            }
+            for (; u < fours; u += LANES) {
                 sum += dot(widened4(r + 4 * u), x4(x + 4 * u));
             }
         } else {

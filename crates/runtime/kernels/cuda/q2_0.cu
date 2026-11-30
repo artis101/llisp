@@ -18,23 +18,38 @@ static __device__ __forceinline__ float4 codes2(uint q) {
                        (float)((q >> 4) & 3u), (float)((q >> 6) & 3u)) - 1.0f;
 }
 
+#ifndef Q2_0_ROWS
+#define Q2_0_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_q2_0(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(Q2_0_ROWS)
     const uint blocks = p.cols / 64;
     const uint row_bytes = blocks * 18;
     const uint k = lane % 8;
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[Q2_0_ROWS];
+    #pragma unroll
+    for (int i = 0; i < Q2_0_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[Q2_0_ROWS];
+        #pragma unroll
+        for (int i = 0; i < Q2_0_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 8; b < blocks; b += 4) {
             float4 lo, hi;
             x8(x + 64 * b + 8 * k, lo, hi);
-            const uchar *block = r + b * 18;
-            const uint q = u16_at(block + 2 + 2 * k);
-            const float part = dot(lo, codes2(q)) + dot(hi, codes2(q >> 8));
-            sum += half_even(block) * part;
+            #pragma unroll
+            for (int i = 0; i < Q2_0_ROWS; i++) {
+                const uchar *block = r[i] + b * 18;
+                const uint q = u16_at(block + 2 + 2 * k);
+                const float part = dot(lo, codes2(q)) + dot(hi, codes2(q >> 8));
+                sum[i] += half_even(block) * part;
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        write_rows<Q2_0_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

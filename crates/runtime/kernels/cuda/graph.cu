@@ -95,6 +95,14 @@ extern "C" __global__ void norm_rows(float *m, const float *c, const float *, co
 
 #define WIDE_GROUPS 16
 
+// What one thread reads of a long vector at once: the values tid, tid +
+// threads, ..., up to SPREAD of them. A loop over them that reads one
+// and then waits for it waits for every read in turn, and a read from
+// memory takes about a microsecond here; reads issued together are
+// waited for once. Sums are still added up in the loop's order.
+#define SPREAD 12
+
+
 extern "C" __global__ void norm_wide(float *m, const float *c, const float *, const float *,
                                      NormParams p, uint step) {
     __shared__ float part[WIDE_GROUPS];
@@ -104,13 +112,33 @@ extern "C" __global__ void norm_wide(float *m, const float *c, const float *, co
     const uint sg = tid / LANES;
     const uint groups = blockDim.x / LANES;
     const uint threads = blockDim.x;
+    // A row of at most SPREAD values a thread is read once, all at once.
+    const bool held = p.n <= SPREAD * threads;
+    float v[SPREAD];
     float sum = 0.0f;
-    for (uint i = tid; i < p.n; i += threads) {
-        float v = m[p.src + i];
-        if (p.pre != NONE) {
-            v *= c[p.pre + i];
+    if (held) {
+        #pragma unroll
+        for (uint k = 0; k < SPREAD; k++) {
+            const uint i = tid + k * threads;
+            v[k] = i < p.n ? m[p.src + i] : 0.0f;
+            if (p.pre != NONE && i < p.n) {
+                v[k] *= c[p.pre + i];
+            }
         }
-        sum += v * v;
+        #pragma unroll
+        for (uint k = 0; k < SPREAD; k++) {
+            if (tid + k * threads < p.n) {
+                sum += v[k] * v[k];
+            }
+        }
+    } else {
+        for (uint i = tid; i < p.n; i += threads) {
+            float v = m[p.src + i];
+            if (p.pre != NONE) {
+                v *= c[p.pre + i];
+            }
+            sum += v * v;
+        }
     }
     const float mine = warp_sum(sum);
     if (lane == 0) {
@@ -124,6 +152,20 @@ extern "C" __global__ void norm_wide(float *m, const float *c, const float *, co
     const float scale = p.mode == 0
         ? 1.0f / sqrtf(total / (float)p.n + p.eps)
         : (1.0f / fmaxf(sqrtf(total), p.eps)) * p.eps;
+    if (held) {
+        #pragma unroll
+        for (uint k = 0; k < SPREAD; k++) {
+            const uint i = tid + k * threads;
+            if (i < p.n) {
+                float out = v[k] * scale;
+                if (p.post != NONE) {
+                    out *= c[p.post + i];
+                }
+                m[p.dst + i] = out;
+            }
+        }
+        return;
+    }
     for (uint i = tid; i < p.n; i += threads) {
         float v = m[p.src + i];
         if (p.pre != NONE) {
@@ -154,10 +196,115 @@ struct MixParams {
     float eps;
 };
 
+// Up to eight states of up to SPREAD values a thread are read all at once
+// and kept; a longer state is read as it is needed.
+static __device__ __forceinline__ void depth_mix_held(float *m, const float *c, MixParams p,
+                                                      float *part) {
+    const uint tid = threadIdx.x;
+    const uint lane = tid % LANES;
+    const uint sg = tid / LANES;
+    const uint groups = blockDim.x / LANES;
+    const uint threads = blockDim.x;
+    const uint q = blockIdx.x;
+    const float *query = c + p.query + q * p.e;
+    const uint last = p.states - 1;
+    float v[8][SPREAD];
+    float qv[SPREAD];
+    #pragma unroll
+    for (uint s = 0; s < 8; s++) {
+        #pragma unroll
+        for (uint k = 0; k < SPREAD; k++) {
+            const uint i = tid + k * threads;
+            v[s][k] = s < p.states && i < p.e ? m[p.state[s] + i] : 0.0f;
+        }
+    }
+    #pragma unroll
+    for (uint k = 0; k < SPREAD; k++) {
+        const uint i = tid + k * threads;
+        qv[k] = i < p.e ? query[i] : 0.0f;
+    }
+    // The last state's norm, added up as `norm_wide` adds it.
+    float square = 0.0f;
+    #pragma unroll
+    for (uint s = 0; s < 8; s++) {
+        if (s == last) {
+            #pragma unroll
+            for (uint k = 0; k < SPREAD; k++) {
+                if (tid + k * threads < p.e) {
+                    square += v[s][k] * v[s][k];
+                }
+            }
+        }
+    }
+    const float squares = warp_sum(square);
+    if (lane == 0) {
+        part[sg] = squares;
+    }
+    __syncthreads();
+    float whole = 0.0f;
+    for (uint g = 0; g < groups; g++) {
+        whole += part[g];
+    }
+    const float norm = 1.0f / sqrtf(whole / (float)p.e + p.eps);
+    __syncthreads();
+    #pragma unroll
+    for (uint s = 0; s < 8; s++) {
+        if (s < p.states) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint k = 0; k < SPREAD; k++) {
+                if (tid + k * threads < p.e) {
+                    sum += (s == last ? v[s][k] * norm : v[s][k]) * qv[k];
+                }
+            }
+            const float mine = warp_sum(sum);
+            if (lane == 0) {
+                part[s * WIDE_GROUPS + sg] = mine;
+            }
+        }
+    }
+    __syncthreads();
+    const float scale = 1.0f / sqrtf((float)p.e);
+    float score[8];
+    float top = -INFINITY_F;
+    for (uint s = 0; s < p.states; s++) {
+        float sum = 0.0f;
+        for (uint g = 0; g < groups; g++) {
+            sum += part[s * WIDE_GROUPS + g];
+        }
+        score[s] = sum * scale;
+        top = fmaxf(top, score[s]);
+    }
+    float total = 0.0f;
+    for (uint s = 0; s < p.states; s++) {
+        score[s] = expf(score[s] - top);
+        total += score[s];
+    }
+    const float inv = 1.0f / total;
+    #pragma unroll
+    for (uint k = 0; k < SPREAD; k++) {
+        const uint i = tid + k * threads;
+        if (i < p.e) {
+            float out = 0.0f;
+            #pragma unroll
+            for (uint s = 0; s < 8; s++) {
+                if (s < p.states) {
+                    out += score[s] * inv * (s == last ? v[s][k] * norm : v[s][k]);
+                }
+            }
+            m[p.dst + q * p.e + i] = out;
+        }
+    }
+}
+
 extern "C" __global__ void depth_mix(float *m, const float *c, const float *, const float *,
                                      MixParams p, uint step) {
     __shared__ float part[8 * WIDE_GROUPS];
     POSITION(blockIdx.z)
+    if (p.e <= SPREAD * blockDim.x) {
+        depth_mix_held(m, c, p, part);
+        return;
+    }
     const uint tid = threadIdx.x;
     const uint lane = tid % LANES;
     const uint sg = tid / LANES;
@@ -245,7 +392,7 @@ struct ControlParams {
 
 // The gate's g for every position of the batch: DOWN [norm(cur);
 // norm(message)], `rank` floats, with DOWN's rows of 2 e in c or n. One block
-// of a warp per row, run once for the whole batch: a row is read once
+// per row, run once for the whole batch: a row is read once
 // however many positions there are. Neither norm is written anywhere:
 // each is one factor for its half of the row, found here and added up as
 // `norm_wide` adds it with eight warps, and the row's sum is added up as
@@ -265,54 +412,149 @@ struct DownParams {
 
 #define NORM_GROUPS 8
 
+// cuda.rs runs it as blocks of DOWN_WARPS warps (eight would not fit a
+// row's blocks on the device at once): warp g finds the parts of both
+// norms that the one-warp loop finds at its steps g and g + DOWN_WARPS,
+// and the first warp adds them up in the same order and finds the row.
+#define DOWN_WARPS 4
 extern "C" __global__ void control_down(float *m, const float *c, const ushort *n, const float *,
                                         DownParams p, uint step) {
-    const uint lane = threadIdx.x;
+    __shared__ float part[2][NORM_GROUPS];
+    const uint lane = threadIdx.x % LANES;
+    const uint g = threadIdx.x / LANES;
     const uint row = blockIdx.x;
     const float *w = c + p.weight + (ulong)row * 2 * p.e;
     const ushort *w16 = n + p.weight + (ulong)row * 2 * p.e;
     for (uint b = 0; b < p.batch; b++) {
         float *mine = m + (ulong)b * step;
-        float scale[2];
-        for (uint half_of = 0; half_of < 2; half_of++) {
+        for (uint at = g; at < 2 * NORM_GROUPS; at += DOWN_WARPS) {
+            const uint half_of = at / NORM_GROUPS, group = at % NORM_GROUPS;
             const float *src = mine + (half_of == 0 ? p.cur : p.message);
-            float total = 0.0f;
-            for (uint g = 0; g < NORM_GROUPS; g++) {
-                float sum = 0.0f;
-                for (uint i = g * LANES + lane; i < p.e; i += NORM_GROUPS * LANES) {
-                    const float v = src[i];
-                    sum += v * v;
-                }
-                total += warp_sum(sum);
+            float sum = 0.0f;
+            for (uint i = group * LANES + lane; i < p.e; i += NORM_GROUPS * LANES) {
+                const float v = src[i];
+                sum += v * v;
             }
-            scale[half_of] = 1.0f / sqrtf(total / (float)p.e + p.eps);
+            const float mine_part = warp_sum(sum);
+            if (lane == 0) {
+                part[half_of][group] = mine_part;
+            }
         }
-        float sum = 0.0f;
-        for (uint u = lane; u < 2 * p.e / 4; u += LANES) {
-            const uint i = 4 * u;
-            const bool first = i < p.e;
-            const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
-            const float by = first ? scale[0] : scale[1];
-            const float4 weights = p.narrow != 0 ? widened4(w16 + i) : x4(w + i);
-            sum += dot(weights, x4(x) * by);
+        __syncthreads();
+        if (g == 0) {
+            float scale[2];
+            for (uint half_of = 0; half_of < 2; half_of++) {
+                float total = 0.0f;
+                for (uint k = 0; k < NORM_GROUPS; k++) {
+                    total += part[half_of][k];
+                }
+                scale[half_of] = 1.0f / sqrtf(total / (float)p.e + p.eps);
+            }
+            float sum = 0.0f;
+            const uint fours = 2 * p.e / 4;
+            uint u = lane;
+            // Four steps' reads at a time, then the steps in order.
+            for (; u + 3 * LANES < fours; u += 4 * LANES) {
+                float4 wv[4], xv[4];
+                #pragma unroll
+                for (uint k = 0; k < 4; k++) {
+                    const uint i = 4 * (u + k * LANES);
+                    const bool first = i < p.e;
+                    const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
+                    wv[k] = p.narrow != 0 ? widened4(w16 + i) : x4(w + i);
+                    xv[k] = x4(x) * (first ? scale[0] : scale[1]);
+                }
+                #pragma unroll
+                for (uint k = 0; k < 4; k++) {
+                    sum += dot(wv[k], xv[k]);
+                }
+            }
+            for (; u < fours; u += LANES) {
+                const uint i = 4 * u;
+                const bool first = i < p.e;
+                const float *x = first ? mine + p.cur + i : mine + p.message + (i - p.e);
+                const float by = first ? scale[0] : scale[1];
+                const float4 weights = p.narrow != 0 ? widened4(w16 + i) : x4(w + i);
+                sum += dot(weights, x4(x) * by);
+            }
+            const float total = warp_sum(sum);
+            if (lane == 0) {
+                mine[p.dst + row] = total;
+            }
         }
-        const float total = warp_sum(sum);
-        if (lane == 0) {
-            mine[p.dst + row] = total;
-        }
+        // The parts are not to be overwritten before they are added up.
+        __syncthreads();
     }
 }
 
+// Most a block of `control` stages: its rows of both BF16 matrices, read
+// in whole lines, as floats a row and one apart (so that thread t reading
+// its row's value r never queues behind another for a bank).
+#define CONTROL_RANK 64
+#define CONTROL_THREADS 64
+
 extern "C" __global__ void control(float *m, const float *c, const ushort *n, const float *,
                                    ControlParams p, uint step) {
+    __shared__ float staged[2][CONTROL_THREADS][CONTROL_RANK + 1];
+    __shared__ float gs[CONTROL_RANK];
     const uint i = FLAT_X;
+    POSITION(blockIdx.z)
+    const bool staging = p.narrow != 0 && p.rank <= CONTROL_RANK && blockDim.x == CONTROL_THREADS;
+    if (staging) {
+        // The block's rows are one run of rows * rank halves in each.
+        const uint first = blockIdx.x * CONTROL_THREADS;
+        const uint rows = min((uint)CONTROL_THREADS, p.e - first);
+        const ushort *gain = n + p.gain + first * p.rank;
+        const ushort *forget = n + p.forget + first * p.rank;
+        if (p.rank == CONTROL_RANK && rows == CONTROL_THREADS
+            && (((size_t)gain | (size_t)forget) & 15) == 0) {
+            // A full block: eight halves to a read, every read at once.
+            const uint4 *g8 = (const uint4 *)gain, *f8 = (const uint4 *)forget;
+            uint4 a[8], b[8];
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                a[j] = g8[threadIdx.x + j * CONTROL_THREADS];
+                b[j] = f8[threadIdx.x + j * CONTROL_THREADS];
+            }
+            #pragma unroll
+            for (uint j = 0; j < 8; j++) {
+                const uint k = 8 * (threadIdx.x + j * CONTROL_THREADS);
+                float *to_a = &staged[0][k / CONTROL_RANK][k % CONTROL_RANK];
+                float *to_b = &staged[1][k / CONTROL_RANK][k % CONTROL_RANK];
+                const uint wa[4] = {a[j].x, a[j].y, a[j].z, a[j].w};
+                const uint wb[4] = {b[j].x, b[j].y, b[j].z, b[j].w};
+                #pragma unroll
+                for (uint h = 0; h < 4; h++) {
+                    to_a[2 * h] = __uint_as_float(wa[h] << 16);
+                    to_a[2 * h + 1] = __uint_as_float(wa[h] & 0xffff0000u);
+                    to_b[2 * h] = __uint_as_float(wb[h] << 16);
+                    to_b[2 * h + 1] = __uint_as_float(wb[h] & 0xffff0000u);
+                }
+            }
+        } else {
+            for (uint k = threadIdx.x; k < rows * p.rank; k += CONTROL_THREADS) {
+                staged[0][k / p.rank][k % p.rank] = widened(gain[k]);
+                staged[1][k / p.rank][k % p.rank] = widened(forget[k]);
+            }
+        }
+        for (uint r = threadIdx.x; r < p.rank; r += CONTROL_THREADS) {
+            gs[r] = m[p.g + r];
+        }
+        __syncthreads();
+    }
     if (i >= p.e) {
         return;
     }
-    POSITION(blockIdx.z)
     float gain = 0.0f;
     float forget = 0.0f;
-    if (p.narrow != 0) {
+    if (staging) {
+        const uint t = threadIdx.x;
+        for (uint r = 0; r < p.rank; r++) {
+            const float g = gs[r];
+            gain += staged[0][t][r] * g;
+            forget += staged[1][t][r] * g;
+        }
+    } else if (p.narrow != 0) {
         for (uint r = 0; r < p.rank; r++) {
             const float g = m[p.g + r];
             gain += widened(n[p.gain + i * p.rank + r]) * g;
@@ -489,23 +731,77 @@ static __device__ __forceinline__ float4 halves4(const __half *h) {
                        __half2float(h[3]));
 }
 
-// One thread per (cached position from `base`, head) and position.
+// The same from the two words of `w`.
+static __device__ __forceinline__ float4 halves4_of(uint2 w) {
+    const float2 lo = half_pair(w.x), hi = half_pair(w.y);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+// One thread per (cached position from `base`, head) and position. The
+// keys of a block's positions are read into memory the block shares first,
+// in whole lines and all at once (a thread reading its own key alone reads
+// a line for every thread of the warp, one after another), when they are
+// 128 halves on a 16-byte boundary and cuda.rs gives 64 threads a block.
+#define KEY_HALVES 128
+#define KEY_BLOCK 64
+
 extern "C" __global__ void attend_scores(float *m, const float *c, const __half *keys,
                                          float *scratch, AttendParams p, uint step) {
+    __shared__ uint staged[KEY_BLOCK][KEY_HALVES / 2 + 1];
     const uint z = blockIdx.z;
     const uint x = FLAT_X;
     const uint pos = p.pos + z;
     const uint p0 = p.base + x;
     const uint h = blockIdx.y;
-    if (p0 < oldest_of(pos, p.window) || p0 > pos || h >= p.heads) {
+    const uint oldest = oldest_of(pos, p.window);
+    const __half *head_keys = keys + (h / p.share) * p.d;
+    const bool staging = p.dot != 0 && p.d == KEY_HALVES && blockDim.x == KEY_BLOCK
+        && h < p.heads && (((size_t)head_keys | ((size_t)p.kv * 2)) & 15) == 0;
+    if (staging) {
+        const uint first = p.base + blockIdx.x * KEY_BLOCK;
+        const uint lo = max(first, oldest);
+        const uint hi = min(first + KEY_BLOCK - 1, pos);
+        if (lo <= hi) {
+            const uint chunks = (hi - lo + 1) * (KEY_HALVES / 8);
+            uint4 got[KEY_HALVES / 8];
+            #pragma unroll
+            for (uint k = 0; k < KEY_HALVES / 8; k++) {
+                const uint at = threadIdx.x + k * KEY_BLOCK;
+                if (at < chunks) {
+                    got[k] = ((const uint4 *)(head_keys + (ulong)(lo + at / 16) * p.kv))[at % 16];
+                }
+            }
+            #pragma unroll
+            for (uint k = 0; k < KEY_HALVES / 8; k++) {
+                const uint at = threadIdx.x + k * KEY_BLOCK;
+                if (at < chunks) {
+                    uint *to = &staged[lo - first + at / 16][4 * (at % 16)];
+                    to[0] = got[k].x;
+                    to[1] = got[k].y;
+                    to[2] = got[k].z;
+                    to[3] = got[k].w;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (p0 < oldest || p0 > pos || h >= p.heads) {
         return;
     }
     m += (ulong)z * step;
     float *cell = scratch + ((ulong)z * p.heads + h) * p.span + x;
     float score = *cell;
-    if (p.dot != 0) {
+    if (staging) {
         const float *q = m + p.q + h * p.d;
-        const __half *key = keys + (ulong)p0 * p.kv + (h / p.share) * p.d;
+        const uint *mine = staged[threadIdx.x];
+        score = 0.0f;
+        for (uint i = 0; i < KEY_HALVES; i += 4) {
+            score += dot(x4(q + i), halves4_of(make_uint2(mine[i / 2], mine[i / 2 + 1])));
+        }
+        score *= p.kq_scale;
+    } else if (p.dot != 0) {
+        const float *q = m + p.q + h * p.d;
+        const __half *key = head_keys + (ulong)p0 * p.kv;
         score = 0.0f;
         for (uint i = 0; i < p.d; i += 4) {
             score += dot(x4(q + i), halves4(key + i));
@@ -578,28 +874,79 @@ extern "C" __global__ void attend_weights(float *, const float *, float *scratch
     }
 }
 
-// One block of a warp per (value index, head) and position: lane l adds
-// up the cached positions l, l + 32, ..., so that a long view is
-// thirty-two short sums and not one long one.
+// One block of a warp per VALUE_ROWS (value index, head) pairs and
+// position, as cuda.rs launches it: lane l adds up the cached positions l,
+// l + 32, ..., so that a long view is thirty-two short sums and not one
+// long one. A warp's rows share the weights it reads, and their reads are
+// issued together.
+#define VALUE_ROWS 4
+
 extern "C" __global__ void attend_values(float *m, const float *, const __half *values,
                                          const float *scratch, AttendParams p, uint step) {
     const uint lane = threadIdx.x;
-    const uint h = blockIdx.x / p.d;
-    const uint i = blockIdx.x % p.d;
+    const uint per_warp = (p.d * p.heads) / gridDim.x;
     POSITION(blockIdx.z)
     const uint pos = p.pos + blockIdx.z;
     const uint oldest = oldest_of(pos, p.window);
     const uint count = pos - oldest + 1;
-    const float *weight = scratch + ((ulong)blockIdx.z * p.heads + h) * p.span + (oldest - p.base);
-    const __half *value = values + (ulong)((h / p.share) * p.d + i) * p.cap + oldest;
-    float sum = 0.0f;
-    for (uint at = lane; at < count; at += LANES) {
-        sum += weight[at] * __half2float(value[at]);
+    if (per_warp == VALUE_ROWS && p.d % VALUE_ROWS == 0) {
+        // The rows are value indices i0 .. i0 + 3 of one head.
+        const uint first = blockIdx.x * VALUE_ROWS;
+        const uint h = first / p.d;
+        const uint i0 = first % p.d;
+        const float *weight = scratch + ((ulong)blockIdx.z * p.heads + h) * p.span + (oldest - p.base);
+        const __half *value = values + (ulong)((h / p.share) * p.d + i0) * p.cap + oldest;
+        float sum[VALUE_ROWS];
+        #pragma unroll
+        for (uint r = 0; r < VALUE_ROWS; r++) {
+            sum[r] = 0.0f;
+        }
+        uint at = lane;
+        for (; at + LANES < count; at += 2 * LANES) {
+            const float w0 = weight[at], w1 = weight[at + LANES];
+            __half v0[VALUE_ROWS], v1[VALUE_ROWS];
+            #pragma unroll
+            for (uint r = 0; r < VALUE_ROWS; r++) {
+                v0[r] = value[(ulong)r * p.cap + at];
+                v1[r] = value[(ulong)r * p.cap + at + LANES];
+            }
+            #pragma unroll
+            for (uint r = 0; r < VALUE_ROWS; r++) {
+                sum[r] += w0 * __half2float(v0[r]);
+                sum[r] += w1 * __half2float(v1[r]);
+            }
+        }
+        for (; at < count; at += LANES) {
+            const float w0 = weight[at];
+            #pragma unroll
+            for (uint r = 0; r < VALUE_ROWS; r++) {
+                sum[r] += w0 * __half2float(value[(ulong)r * p.cap + at]);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0; r < VALUE_ROWS; r++) {
+            const float total = warp_sum(sum[r]);
+            if (lane == 0) {
+                const float gate = m[p.gate + h * p.d + i0 + r];
+                m[p.dst + h * p.d + i0 + r] = total * (1.0f / (1.0f + expf(-gate)));
+            }
+        }
+        return;
     }
-    const float total = warp_sum(sum);
-    if (lane == 0) {
-        const float gate = m[p.gate + h * p.d + i];
-        m[p.dst + h * p.d + i] = total * (1.0f / (1.0f + expf(-gate)));
+    for (uint row = blockIdx.x * per_warp; row < (blockIdx.x + 1) * per_warp; row++) {
+        const uint h = row / p.d;
+        const uint i = row % p.d;
+        const float *weight = scratch + ((ulong)blockIdx.z * p.heads + h) * p.span + (oldest - p.base);
+        const __half *value = values + (ulong)((h / p.share) * p.d + i) * p.cap + oldest;
+        float sum = 0.0f;
+        for (uint at = lane; at < count; at += LANES) {
+            sum += weight[at] * __half2float(value[at]);
+        }
+        const float total = warp_sum(sum);
+        if (lane == 0) {
+            const float gate = m[p.gate + h * p.d + i];
+            m[p.dst + h * p.d + i] = total * (1.0f / (1.0f + expf(-gate)));
+        }
     }
 }
 

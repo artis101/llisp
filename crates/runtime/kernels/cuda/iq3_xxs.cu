@@ -15,36 +15,54 @@
 // metal, dequantize.h, MIT) gives for one `il`, multiplied as iq3_xxs_block
 // in quant/iq.rs multiplies them.
 
+#ifndef IQ3_XXS_ROWS
+#define IQ3_XXS_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_iq3_xxs(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(IQ3_XXS_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 98;
     const uint side = lane % 2;
     const uint s = (lane / 2) % 8;
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[IQ3_XXS_ROWS];
+    #pragma unroll
+    for (int i = 0; i < IQ3_XXS_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[IQ3_XXS_ROWS];
+        #pragma unroll
+        for (int i = 0; i < IQ3_XXS_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 16; b < blocks; b += 2) {
             const float *xb = x + 256 * b + 32 * s + 16 * side;
             float4 x0, x1, x2, x3;
             x8(xb, x0, x1);
             x8(xb + 8, x2, x3);
-            const uchar *block = r + b * 98;
-            const uchar *q = block + 2 + 8 * s + 4 * side;
-            const uint idx = u16_at(q) | (u16_at(q + 2) << 16);
-            const uchar *sas = block + 66 + 4 * s;
-            const uint aux = u16_at(sas) | (u16_at(sas + 2) << 16);
-            const uint shift = 14 * side;
-            const uint s0 = iq2_signs((aux >> shift) & 127u);
-            const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
-            const float part = dot(x0, signed4(iq3xxs_grid[idx & 255u], s0))
-                             + dot(x1, signed4(iq3xxs_grid[(idx >> 8) & 255u], s0 >> 4))
-                             + dot(x2, signed4(iq3xxs_grid[(idx >> 16) & 255u], s1))
-                             + dot(x3, signed4(iq3xxs_grid[idx >> 24], s1 >> 4));
-            sum += half_even(block) * (0.5f + (float)(aux >> 28)) * part;
+            #pragma unroll
+            for (int i = 0; i < IQ3_XXS_ROWS; i++) {
+                const uchar *block = r[i] + b * 98;
+                const uchar *q = block + 2 + 8 * s + 4 * side;
+                const uint idx = u16_at(q) | (u16_at(q + 2) << 16);
+                const uchar *sas = block + 66 + 4 * s;
+                const uint aux = u16_at(sas) | (u16_at(sas + 2) << 16);
+                const uint shift = 14 * side;
+                const uint s0 = iq2_signs((aux >> shift) & 127u);
+                const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
+                const float part = dot(x0, signed4(iq3xxs_grid[idx & 255u], s0))
+                                 + dot(x1, signed4(iq3xxs_grid[(idx >> 8) & 255u], s0 >> 4))
+                                 + dot(x2, signed4(iq3xxs_grid[(idx >> 16) & 255u], s1))
+                                 + dot(x3, signed4(iq3xxs_grid[idx >> 24], s1 >> 4));
+                sum[i] += half_even(block) * (0.5f + (float)(aux >> 28)) * part;
+            }
         }
-        sum *= 0.5f;
-        write_row(y, row_scale, row, sum, lane);
+        #pragma unroll
+        for (int i = 0; i < IQ3_XXS_ROWS; i++) {
+            sum[i] *= 0.5f;
+        }
+        write_rows<IQ3_XXS_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

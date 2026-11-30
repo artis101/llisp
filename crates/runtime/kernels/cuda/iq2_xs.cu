@@ -13,28 +13,46 @@
 // metal, dequantize.h, MIT) gives for one `il`, multiplied as iq2_xs_block
 // in quant/iq.rs multiplies them.
 
+#ifndef IQ2_XS_ROWS
+#define IQ2_XS_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_iq2_xs(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(IQ2_XS_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 74;
     const uint nibble = 4 * ((lane / 2) % 2);
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[IQ2_XS_ROWS];
+    #pragma unroll
+    for (int i = 0; i < IQ2_XS_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[IQ2_XS_ROWS];
+        #pragma unroll
+        for (int i = 0; i < IQ2_XS_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         const float *xb = x + 8 * lane;
         for (uint b = 0; b < blocks; b++, xb += 256) {
             float4 lo, hi;
             x8(xb, lo, hi);
-            const uchar *block = r + b * 74;
-            const uint q = u16_at(block + 2 + 2 * lane);
-            const uint2 grid = iq2xs_grid[q & 511u];
-            const uint signs = iq2_signs(q >> 9);
-            const uint s = (block[66 + lane / 4] >> nibble) & 15u;
-            const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
-            sum += half_even(block) * (0.5f + (float)s) * part;
+            #pragma unroll
+            for (int i = 0; i < IQ2_XS_ROWS; i++) {
+                const uchar *block = r[i] + b * 74;
+                const uint q = u16_at(block + 2 + 2 * lane);
+                const uint2 grid = iq2xs_grid[q & 511u];
+                const uint signs = iq2_signs(q >> 9);
+                const uint s = (block[66 + lane / 4] >> nibble) & 15u;
+                const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
+                sum[i] += half_even(block) * (0.5f + (float)s) * part;
+            }
         }
-        sum *= 0.25f;
-        write_row(y, row_scale, row, sum, lane);
+        #pragma unroll
+        for (int i = 0; i < IQ2_XS_ROWS; i++) {
+            sum[i] *= 0.25f;
+        }
+        write_rows<IQ2_XS_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

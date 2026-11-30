@@ -92,6 +92,39 @@ struct MatvecParams {
 
 #define MATVEC_END }
 
+// The same for kernels that take R rows to a warp, so that the inputs a
+// lane reads are read once for all R: `ceil(rows / R) * jobs` warps, warp
+// u being rows R (u % groups) on of job u / groups. A lane's sums are added
+// up in the order the one-row kernel adds them, so the bits are the same.
+// Each kernel's R is the default of its <FORMAT>_ROWS macro, and its entry
+// in the cuda.rs MATVEC table, which sizes the grid, must say the same.
+#define MATVEC_JOB_ROWS(R) \
+    const uint lane = threadIdx.x % LANES; \
+    const uint unit = blockIdx.x * WARPS + threadIdx.x / LANES; \
+    const uint groups = (p.rows + (R) - 1) / (R); \
+    const uint row0 = (unit % groups) * (R); \
+    const uint job = unit / groups; \
+    uint expert = 0, turns = p.batch, entries = 0; \
+    if (p.jobs != NONE) { \
+        const uint *table = ids + p.jobs; \
+        if (job >= table[0]) { \
+            return; \
+        } \
+        expert = table[1 + 3 * job]; \
+        turns = min(table[2 + 3 * job], p.batch * p.used); \
+        entries = table[3 + 3 * job]; \
+    } else if (job != 0) { \
+        return; \
+    } \
+    w += (ulong)expert * p.expert_bytes; \
+    const float row_scale = p.scale * scales[expert]; \
+    const float *const x_first = x; \
+    float *const y_first = y;
+
+// The first byte of row row0 + i of a job: past the last row, the last
+// row again, whose sums nobody writes.
+#define ROW_AT(i, row_bytes) (w + (ulong)min(row0 + (i), p.rows - 1) * (row_bytes))
+
 // The sum of a value over the warp, the same in every lane.
 static __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -112,6 +145,19 @@ static __device__ __forceinline__ void write_row(float *y, float scale, uint row
     const float total = warp_sum(sum);
     if (lane == 0) {
         y[row] = total * scale;
+    }
+}
+
+// Writes R rows' sums, row0 + i for sum[i], those that are rows.
+template <int R>
+static __device__ __forceinline__ void write_rows(float *y, float scale, uint row0, uint rows,
+                                                  const float *sum, uint lane) {
+    #pragma unroll
+    for (int i = 0; i < R; i++) {
+        const float total = warp_sum(sum[i]);
+        if (lane == 0 && row0 + i < rows) {
+            y[row0 + i] = total * scale;
+        }
     }
 }
 
@@ -212,10 +258,20 @@ static __device__ __forceinline__ float4 ubytes4(uint word) {
                        (float)((word >> 16) & 255u), (float)(word >> 24));
 }
 
-// The four bytes of `word`, low byte first, as signed values.
+// Byte J of `word`, sign-extended to 32 bits: one byte permute.
+template <int J>
+static __device__ __forceinline__ int sbyte(uint word) {
+    uint out;
+    asm("prmt.b32 %0, %1, 0, %2;" : "=r"(out) : "r"(word), "n"((((8 + J) * 0x111) << 4) | J));
+    return (int)out;
+}
+
+// The four bytes of `word`, low byte first, as signed values. A byte
+// converted as a signed char takes the device's slow conversion unit; as
+// a sign-extended int it takes the fast one, and the value is the same.
 static __device__ __forceinline__ float4 sbytes4(uint word) {
-    return make_float4((float)(signed char)word, (float)(signed char)(word >> 8),
-                       (float)(signed char)(word >> 16), (float)(signed char)(word >> 24));
+    return make_float4((float)sbyte<0>(word), (float)sbyte<1>(word),
+                       (float)sbyte<2>(word), (float)sbyte<3>(word));
 }
 
 // 0x01 in byte j for each bit j set of the low four of `bits`.

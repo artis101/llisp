@@ -28,33 +28,48 @@ static __device__ __forceinline__ float4 codes6(uint low, uint top) {
     return ubytes4((low & 0x0f0f0f0fu) | (top & 0x30303030u)) - 32.0f;
 }
 
+#ifndef Q6_K_ROWS
+#define Q6_K_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_q6_k(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(Q6_K_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 210;
     const uint n = (lane / 8) % 2;
     const uint l = 4 * (lane % 8);
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[Q6_K_ROWS];
+    #pragma unroll
+    for (int i = 0; i < Q6_K_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[Q6_K_ROWS];
+        #pragma unroll
+        for (int i = 0; i < Q6_K_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 16; b < blocks; b += 2) {
             const float *xb = x + 256 * b + 128 * n + l;
             const float4 x0 = x4(xb);
             const float4 x1 = x4(xb + 32);
             const float4 x2 = x4(xb + 64);
             const float4 x3 = x4(xb + 96);
-            const uchar *block = r + b * 210;
-            const uint q1 = u32_at(block + 64 * n + l);
-            const uint q2 = u32_at(block + 64 * n + 32 + l);
-            const uint qh = u32_at(block + 128 + 32 * n + l);
-            const signed char *sc = (const signed char *)block + 192 + 8 * n + l / 16;
-            const float part = dot(x0, codes6(q1, qh << 4)) * (float)sc[0]
-                             + dot(x1, codes6(q2, qh << 2)) * (float)sc[2]
-                             + dot(x2, codes6(q1 >> 4, qh)) * (float)sc[4]
-                             + dot(x3, codes6(q2 >> 4, qh >> 2)) * (float)sc[6];
-            sum += half_even(block + 208) * part;
+            #pragma unroll
+            for (int i = 0; i < Q6_K_ROWS; i++) {
+                const uchar *block = r[i] + b * 210;
+                const uint q1 = u32_at(block + 64 * n + l);
+                const uint q2 = u32_at(block + 64 * n + 32 + l);
+                const uint qh = u32_at(block + 128 + 32 * n + l);
+                const signed char *sc = (const signed char *)block + 192 + 8 * n + l / 16;
+                const float part = dot(x0, codes6(q1, qh << 4)) * (float)sc[0]
+                                 + dot(x1, codes6(q2, qh << 2)) * (float)sc[2]
+                                 + dot(x2, codes6(q1 >> 4, qh)) * (float)sc[4]
+                                 + dot(x3, codes6(q2 >> 4, qh >> 2)) * (float)sc[6];
+                sum[i] += half_even(block + 208) * part;
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        write_rows<Q6_K_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

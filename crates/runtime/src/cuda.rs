@@ -52,6 +52,9 @@ struct Matvec {
     /// Whether the source has a `decode16`, which the kernel for batches
     /// (`mm.cu`) is built on.
     tiled: bool,
+    /// Rows to a warp: `MATVEC_JOB_ROWS` in `common.cuh`, 1 for a kernel
+    /// built on `MATVEC_JOB`.
+    rows: usize,
 }
 
 impl Matvec {
@@ -64,6 +67,7 @@ impl Matvec {
             name,
             align: 1,
             tiled: false,
+            rows: 1,
         }
     }
 
@@ -73,6 +77,10 @@ impl Matvec {
 
     const fn align(self, align: usize) -> Matvec {
         Matvec { align, ..self }
+    }
+
+    const fn rows(self, rows: usize) -> Matvec {
+        Matvec { rows, ..self }
     }
 
     const fn tiled(self) -> Matvec {
@@ -86,22 +94,22 @@ impl Matvec {
 /// The matvec kernel for each weight format that has one.
 #[rustfmt::skip]
 const MATVEC: &[Matvec] = &[
-    Matvec::new(Format::Q8_0, include_str!("../kernels/cuda/q8_0.cu"), "matvec_q8_0").tiled(),
+    Matvec::new(Format::Q8_0, include_str!("../kernels/cuda/q8_0.cu"), "matvec_q8_0").align(2).rows(4).tiled(),
     Matvec::new(Format::F16, include_str!("../kernels/cuda/f16.cu"), "matvec_f16").align(2).tiled(),
     Matvec::new(Format::F32, include_str!("../kernels/cuda/f32.cu"), "matvec_f32").align(4).tiled(),
     Matvec::new(Format::Bf16, include_str!("../kernels/cuda/bf16.cu"), "matvec_bf16").align(2).tiled(),
     // MATVEC-KERNELS: one line per format, added with its kernel.
-    Matvec::new(Format::Q2_0, include_str!("../kernels/cuda/q2_0.cu"), "matvec_q2_0").align(2).tiled(),
-    Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(FP4).align(4).tiled(),
-    Matvec::new(Format::Mxfp4, include_str!("../kernels/cuda/mxfp4.cu"), "matvec_mxfp4").prelude(FP4).tiled(),
-    Matvec::new(Format::Iq1S, include_str!("../kernels/cuda/iq1_s.cu"), "matvec_iq1_s").prelude(include_str!("../kernels/cuda/iq1_s_grid.cuh")).align(2).tiled(),
-    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/cuda/iq2_xxs.cu"), "matvec_iq2_xxs").prelude(include_str!("../kernels/cuda/iq2_xxs_grid.cuh")).align(2).tiled(),
-    Matvec::new(Format::Iq2Xs, include_str!("../kernels/cuda/iq2_xs.cu"), "matvec_iq2_xs").prelude(include_str!("../kernels/cuda/iq2_xs_grid.cuh")).align(2).tiled(),
-    Matvec::new(Format::Iq2S, include_str!("../kernels/cuda/iq2_s.cu"), "matvec_iq2_s").prelude(include_str!("../kernels/cuda/iq2_s_grid.cuh")).align(2).tiled(),
-    Matvec::new(Format::Q4K, include_str!("../kernels/cuda/q4_k.cu"), "matvec_q4_k").align(4).tiled(),
-    Matvec::new(Format::Q5K, include_str!("../kernels/cuda/q5_k.cu"), "matvec_q5_k").align(4).tiled(),
-    Matvec::new(Format::Q6K, include_str!("../kernels/cuda/q6_k.cu"), "matvec_q6_k").align(2).tiled(),
-    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/cuda/iq3_xxs.cu"), "matvec_iq3_xxs").prelude(include_str!("../kernels/cuda/iq3_xxs_grid.cuh")).align(2).tiled(),
+    Matvec::new(Format::Q2_0, include_str!("../kernels/cuda/q2_0.cu"), "matvec_q2_0").align(2).rows(4).tiled(),
+    Matvec::new(Format::Nvfp4, include_str!("../kernels/cuda/nvfp4.cu"), "matvec_nvfp4").prelude(FP4).align(4).rows(4).tiled(),
+    Matvec::new(Format::Mxfp4, include_str!("../kernels/cuda/mxfp4.cu"), "matvec_mxfp4").prelude(FP4).rows(4).tiled(),
+    Matvec::new(Format::Iq1S, include_str!("../kernels/cuda/iq1_s.cu"), "matvec_iq1_s").prelude(include_str!("../kernels/cuda/iq1_s_grid.cuh")).align(2).rows(4).tiled(),
+    Matvec::new(Format::Iq2Xxs, include_str!("../kernels/cuda/iq2_xxs.cu"), "matvec_iq2_xxs").prelude(include_str!("../kernels/cuda/iq2_xxs_grid.cuh")).align(2).rows(4).tiled(),
+    Matvec::new(Format::Iq2Xs, include_str!("../kernels/cuda/iq2_xs.cu"), "matvec_iq2_xs").prelude(include_str!("../kernels/cuda/iq2_xs_grid.cuh")).align(2).rows(4).tiled(),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/cuda/iq2_s.cu"), "matvec_iq2_s").prelude(include_str!("../kernels/cuda/iq2_s_grid.cuh")).align(2).rows(2).tiled(),
+    Matvec::new(Format::Q4K, include_str!("../kernels/cuda/q4_k.cu"), "matvec_q4_k").align(4).rows(4).tiled(),
+    Matvec::new(Format::Q5K, include_str!("../kernels/cuda/q5_k.cu"), "matvec_q5_k").align(4).rows(4).tiled(),
+    Matvec::new(Format::Q6K, include_str!("../kernels/cuda/q6_k.cu"), "matvec_q6_k").align(2).rows(4).tiled(),
+    Matvec::new(Format::Iq3Xxs, include_str!("../kernels/cuda/iq3_xxs.cu"), "matvec_iq3_xxs").prelude(include_str!("../kernels/cuda/iq3_xxs_grid.cuh")).align(2).rows(4).tiled(),
 ];
 
 /// The kernel for batches, compiled after a format's own source.
@@ -556,8 +564,9 @@ struct Kernel(Handle);
 pub struct Gpu {
     context: Arc<Context>,
     name: String,
-    /// Each format's kernel and the alignment its weights need.
-    matvec: HashMap<Format, (Kernel, usize)>,
+    /// Each format's kernel, the alignment its weights need and its rows
+    /// to a warp.
+    matvec: HashMap<Format, (Kernel, usize, usize)>,
     /// The kernel for batches, for each format it is built for.
     matmat: HashMap<Format, Kernel>,
     other: HashMap<&'static str, Kernel>,
@@ -747,11 +756,11 @@ impl Gpu {
             if kernel.tiled {
                 let source = format!("{source}\n{MATMAT}");
                 let built = compile(&context, &source, &[kernel.name, "matmat"])?;
-                matvec.insert(kernel.format, (built[0], kernel.align));
+                matvec.insert(kernel.format, (built[0], kernel.align, kernel.rows));
                 matmat.insert(kernel.format, built[1]);
             } else {
                 let built = compile(&context, &source, &[kernel.name])?;
-                matvec.insert(kernel.format, (built[0], kernel.align));
+                matvec.insert(kernel.format, (built[0], kernel.align, kernel.rows));
             }
         }
         let mut other = HashMap::new();
@@ -973,7 +982,7 @@ impl Batch<'_> {
         };
         let (matrix, at) = weights;
         let gpu = self.gpu;
-        let Some(&(kernel, align)) = gpu.matvec.get(&format) else {
+        let Some(&(kernel, align, per_warp)) = gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a CUDA kernel for this weight format",
             ));
@@ -1080,7 +1089,7 @@ impl Batch<'_> {
             }
             None => self.launch(
                 kernel,
-                ((rows * jobs).div_ceil(WARPS), 1, 1),
+                ((rows.div_ceil(per_warp) * jobs).div_ceil(WARPS), 1, 1),
                 WARPS * LANES,
                 &mut arguments,
                 what,
@@ -1122,6 +1131,14 @@ impl Batch<'_> {
             (&raw mut step).cast(),
         ];
         let (grid, threads) = match grid {
+            // `control_down` finds its norms with four warps at once:
+            // `DOWN_WARPS` in graph.cu.
+            Grid::Groups(groups) if kernel == "control_down" => ((groups, 1, depth), 4 * LANES),
+            // `attend_values` takes four value rows to a warp, when the
+            // rows divide so: `VALUE_ROWS` in graph.cu.
+            Grid::Groups(groups) if kernel == "attend_values" && groups.is_multiple_of(4) => {
+                ((groups / 4, 1, depth), LANES)
+            }
             Grid::Groups(groups) => ((groups, 1, depth), LANES),
             Grid::Wide { groups, threads } => ((groups, 1, depth), threads),
             Grid::Plane { width, height } => {

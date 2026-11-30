@@ -9,30 +9,48 @@
 // cover one block per step and none idles. The decode follows ggml's
 // kernel_mul_mv_iq2_s_f32 (ggml-metal, mul_mv.metal, MIT).
 
+#ifndef IQ2_S_ROWS
+#define IQ2_S_ROWS 2
+#endif
+
 extern "C" __global__ void matvec_iq2_s(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(IQ2_S_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 82;
     const uint g = lane / 4;
     const uint high = 8 - 2 * (lane % 4);
     const uint nibble = 4 * ((lane / 2) % 2);
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[IQ2_S_ROWS];
+    #pragma unroll
+    for (int i = 0; i < IQ2_S_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[IQ2_S_ROWS];
+        #pragma unroll
+        for (int i = 0; i < IQ2_S_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         const float *xb = x + 8 * lane;
         for (uint b = 0; b < blocks; b++, xb += 256) {
             float4 lo, hi;
             x8(xb, lo, hi);
-            const uchar *block = r + b * 82;
-            const uint index = block[2 + lane] | (((uint)block[66 + g] << high) & 0x300u);
-            const uint2 grid = iq2s_grid[index];
-            const uint signs = block[34 + lane];
-            const uint s = (block[74 + g] >> nibble) & 15u;
-            const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
-            sum += half_even(block) * (0.5f + (float)s) * part;
+            #pragma unroll
+            for (int i = 0; i < IQ2_S_ROWS; i++) {
+                const uchar *block = r[i] + b * 82;
+                const uint index = block[2 + lane] | (((uint)block[66 + g] << high) & 0x300u);
+                const uint2 grid = iq2s_grid[index];
+                const uint signs = block[34 + lane];
+                const uint s = (block[74 + g] >> nibble) & 15u;
+                const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
+                sum[i] += half_even(block) * (0.5f + (float)s) * part;
+            }
         }
-        sum *= 0.25f;
-        write_row(y, row_scale, row, sum, lane);
+        #pragma unroll
+        for (int i = 0; i < IQ2_S_ROWS; i++) {
+            sum[i] *= 0.25f;
+        }
+        write_rows<IQ2_S_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

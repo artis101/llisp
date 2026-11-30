@@ -16,29 +16,44 @@
 // dequantize.h, MIT) gives for one `il`, multiplied as iq1_s_block in
 // quant/iq.rs multiplies them.
 
+#ifndef IQ1_S_ROWS
+#define IQ1_S_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_iq1_s(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(IQ1_S_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 50;
     const uint shift = 3 * (lane % 4);
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[IQ1_S_ROWS];
+    #pragma unroll
+    for (int i = 0; i < IQ1_S_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[IQ1_S_ROWS];
+        #pragma unroll
+        for (int i = 0; i < IQ1_S_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         const float *xb = x + 8 * lane;
         for (uint b = 0; b < blocks; b++, xb += 256) {
             float4 lo, hi;
             x8(xb, lo, hi);
             const float4 both = lo + hi;
             const float sumx = (both.x + both.y) + (both.z + both.w);
-            const uchar *block = r + b * 50;
-            const uint h = u16_at(block + 34 + 2 * (lane / 4));
-            const uint2 grid = iq1s_grid[block[2 + lane] | (((h >> shift) & 7u) << 8)];
-            const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
-            const float part = dot(lo, sbytes4(grid.x)) + dot(hi, sbytes4(grid.y))
-                             + delta * sumx;
-            sum += half_even(block) * (float)(2 * ((h >> 12) & 7u) + 1) * part;
+            #pragma unroll
+            for (int i = 0; i < IQ1_S_ROWS; i++) {
+                const uchar *block = r[i] + b * 50;
+                const uint h = u16_at(block + 34 + 2 * (lane / 4));
+                const uint2 grid = iq1s_grid[block[2 + lane] | (((h >> shift) & 7u) << 8)];
+                const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
+                const float part = dot(lo, sbytes4(grid.x)) + dot(hi, sbytes4(grid.y))
+                                 + delta * sumx;
+                sum[i] += half_even(block) * (float)(2 * ((h >> 12) & 7u) + 1) * part;
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        write_rows<IQ1_S_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 

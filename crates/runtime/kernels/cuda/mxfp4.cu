@@ -21,24 +21,39 @@ static __device__ __forceinline__ uint bytes_at(const uchar *qs) {
     return (uint)qs[0] | ((uint)qs[1] << 8) | ((uint)qs[2] << 16) | ((uint)qs[3] << 24);
 }
 
+#ifndef MXFP4_ROWS
+#define MXFP4_ROWS 4
+#endif
+
 extern "C" __global__ void matvec_mxfp4(MATVEC_ARGS) {
-    MATVEC_JOB
+    MATVEC_JOB_ROWS(MXFP4_ROWS)
     const uint blocks = p.cols / 32;
     const uint row_bytes = blocks * 17;
     const uint k = lane % 4;
-    const uchar *r = w + (ulong)row * row_bytes;
+    const uchar *r[MXFP4_ROWS];
+    #pragma unroll
+    for (int i = 0; i < MXFP4_ROWS; i++) {
+        r[i] = ROW_AT(i, row_bytes);
+    }
     MATVEC_EACH
-        float sum = 0.0f;
+        float sum[MXFP4_ROWS];
+        #pragma unroll
+        for (int i = 0; i < MXFP4_ROWS; i++) {
+            sum[i] = 0.0f;
+        }
         for (uint b = lane / 4; b < blocks; b += 8) {
             const float *xb = x + 32 * b + 4 * k;
             const float4 lo = x4(xb);
             const float4 hi = x4(xb + 16);
-            const uchar *block = r + b * 17;
-            const uint q = bytes_at(block + 1 + 4 * k);
-            const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
-            sum += e8m0_half(block[0]) * (part * E2M1_UNSCALE);
+            #pragma unroll
+            for (int i = 0; i < MXFP4_ROWS; i++) {
+                const uchar *block = r[i] + b * 17;
+                const uint q = bytes_at(block + 1 + 4 * k);
+                const float part = dot(lo, e2m1(q, 0)) + dot(hi, e2m1(q, 1));
+                sum[i] += e8m0_half(block[0]) * (part * E2M1_UNSCALE);
+            }
         }
-        write_row(y, row_scale, row, sum, lane);
+        write_rows<MXFP4_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 
