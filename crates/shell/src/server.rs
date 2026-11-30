@@ -160,6 +160,11 @@ impl Server {
             ["messages"] if post => self.submit(request),
             ["messages", id] if get => Ok(self.message(id)),
             ["messages", _, "events"] => Ok(Response::error(405, "wrong method for this route")),
+            ["conversation", "clear"] if post => {
+                self.ingress.clear_conversation();
+                Ok(Response::json(202, json!({ "cleared": true })))
+            }
+            ["conversation", "clear"] => Ok(Response::error(405, "wrong method for this route")),
             ["channels", name] if post => self.arrive(name, request),
             ["runs"] if get => self.runs(&request.query),
             ["runs", id] if get => self.run(id),

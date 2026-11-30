@@ -457,7 +457,7 @@ function remember(entry) { const list = history().concat(entry).slice(-30); loca
 function hello() {
   const box = el("div", "hello");
   const h = el("h1"); h.append("What would you", el("br"), "like to ", el("i", "", "know?")); box.append(h);
-  box.append(el("p", "", "LLisp looks through your cameras, keeps notes and answers. Ask about several things at once and each gets a thread of its own."));
+  box.append(el("p", "", "LLisp looks through your cameras, keeps notes and answers. Ask about several things at once and each gets a thread of its own. Type /clear to start over."));
   const chips = el("div", "chips");
   for (const text of ["What's happening in the cabin and outside?", "Who is in the living room?", "What happened overnight?"]) {
     const chip = el("button", "chip", text); chip.type = "button";
@@ -467,10 +467,27 @@ function hello() {
   box.append(chips); return box;
 }
 
+/* Slash commands act on the machine, not the model. */
+async function command(text) {
+  if (text === "/clear") {
+    try { await api("/conversation/clear", { method: "POST" }); }
+    catch (error) { if (error.message === "unauthorized") return; }
+    localStorage.removeItem(HISTORY);
+    $("log").replaceChildren(hello());
+    refreshVitals();
+    return;
+  }
+  const note = el("div", "exchange");
+  note.append(el("div", "note", "Unknown command " + text + ". Try /clear to start a fresh conversation."));
+  $("log").querySelector(".hello")?.remove();
+  $("log").append(note); stick();
+}
+
 $("ask").addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = $("question").value.trim();
   if (!text) return;
+  if (text.startsWith("/")) { $("question").value = ""; return command(text); }
   $("question").value = ""; $("send").disabled = true;
   $("log").querySelector(".hello")?.remove();
   try {

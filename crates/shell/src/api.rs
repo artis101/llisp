@@ -23,7 +23,7 @@ pub struct Route {
     pub does: &'static str,
 }
 
-pub const ROUTES: [Route; 10] = [
+pub const ROUTES: [Route; 11] = [
     Route {
         method: "POST",
         path: "/messages",
@@ -41,6 +41,12 @@ pub const ROUTES: [Route; 10] = [
         path: "/messages/<id>/events",
         auth: Auth::DeviceToken,
         does: "stream the run as it happens (NDJSON)",
+    },
+    Route {
+        method: "POST",
+        path: "/conversation/clear",
+        auth: Auth::DeviceToken,
+        does: "start a fresh conversation",
     },
     Route {
         method: "POST",

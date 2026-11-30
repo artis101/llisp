@@ -466,3 +466,27 @@ fn a_question_about_two_things_is_answered_in_two_threads() {
     assert_eq!(kinds.iter().filter(|kind| **kind == "thread").count(), 2);
     assert_eq!(kinds.last(), Some(&"done"));
 }
+
+#[test]
+fn clearing_the_conversation_leaves_only_the_prefix() {
+    let engine = MockEngine::new([
+        Output::Text("Hello.".to_string()),
+        Output::Text("Hello again.".to_string()),
+    ]);
+    let mut shell = Shell::load(config("clear"), Box::new(engine)).unwrap();
+    let prefix_only = shell.context().segments().len();
+    shell.ask("Hello?").unwrap();
+    shell.step().unwrap();
+    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+
+    shell.ingress().clear_conversation();
+    shell.ask("Hello?").unwrap();
+    shell.step().unwrap();
+    // Only the new question and its answer follow the prefix.
+    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+    let texts: Vec<&str> = shell.context().segments()[prefix_only..]
+        .iter()
+        .map(|segment| segment.text.as_str())
+        .collect();
+    assert_eq!(texts[2], "Hello again.");
+}

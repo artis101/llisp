@@ -51,6 +51,17 @@ impl Shell {
     /// and the next call tries it again, as a new run, up to
     /// [`MAX_ATTEMPTS`] times.
     pub fn step(&mut self) -> Result<Option<MessageId>, Error> {
+        // The owner cleared the conversation. Back to the prefix, which
+        // stays warm.
+        if self.ingress.take_clear() {
+            self.context.end_conversation();
+            self.context_tokens = 0;
+            let segments = self.context.segments().len();
+            self.ingress.update_vitals(|vitals| {
+                vitals.context_tokens = 0;
+                vitals.context_segments = segments;
+            });
+        }
         let Some(entry) = self.ingress.queue().take()? else {
             return Ok(None);
         };

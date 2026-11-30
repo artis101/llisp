@@ -15,7 +15,10 @@ use std::{
     fs,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -141,6 +144,9 @@ struct Inner {
     vitals: Mutex<Vitals>,
     live: Mutex<BTreeMap<MessageId, Live>>,
     live_changed: Condvar,
+    /// The owner asked for a fresh conversation; the run loop ends the
+    /// open one before the next message.
+    clear: AtomicBool,
     /// The event log, as ingress writes it and as wake rules read it.
     events: Area,
     events_seen: Area,
@@ -209,6 +215,7 @@ impl Ingress {
                 }),
                 live: Mutex::new(BTreeMap::new()),
                 live_changed: Condvar::new(),
+                clear: AtomicBool::new(false),
                 events,
                 events_seen,
                 audit,
@@ -269,6 +276,17 @@ impl Ingress {
         drop(queue);
         self.emit(id, json!({ "kind": "queued" }));
         Ok(Some(id))
+    }
+
+    /// Start a fresh conversation: the next message finds only the warm
+    /// prefix, not the questions and answers before it.
+    pub fn clear_conversation(&self) {
+        self.inner.clear.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a fresh conversation was asked for since the last call.
+    pub(crate) fn take_clear(&self) -> bool {
+        self.inner.clear.swap(false, Ordering::SeqCst)
     }
 
     /// Whether a channel of this name exists.
