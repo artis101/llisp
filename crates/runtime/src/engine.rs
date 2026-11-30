@@ -743,7 +743,7 @@ impl Engine for EdgeRuntime {
                         }
                         None => {
                             run = 0;
-                            let logits = if pending.is_empty() {
+                            let mut logits = if pending.is_empty() {
                                 // The position the prompt ended on.
                                 let hidden = loaded
                                     .hidden
@@ -797,6 +797,7 @@ impl Engine for EdgeRuntime {
                                 logits
                             };
                             let started = Instant::now();
+                            parser.keep_readable(&mut logits);
                             let id = sampler
                                 .sample(&logits, bound)
                                 .ok_or_else(|| backend("the grammar allows no token here"))?;
@@ -846,10 +847,11 @@ impl Engine for EdgeRuntime {
                         .as_ref()
                         .ok_or_else(|| backend("no position has been evaluated"))?;
                     // A position evaluated here left its scores with it.
-                    let logits = match scores.take() {
+                    let mut logits = match scores.take() {
                         Some(scores) => scores,
                         None => loaded.model.logits(hidden),
                     };
+                    parser.keep_readable(&mut logits);
                     spent[0] += started.elapsed();
                     let started = Instant::now();
                     let bound = constraint

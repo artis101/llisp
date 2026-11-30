@@ -712,6 +712,32 @@ impl<'v> Parser<'v> {
         self.end
     }
 
+    /// Leaves the model only the blocks this parser reads: where a block's
+    /// type is chosen, every score but those of thinking and text goes to
+    /// negative infinity, and where a header is expected, the tool-call
+    /// type's does, since the parser takes a type there too. Without this
+    /// the model now and then writes a call as a block of its own tool-call
+    /// type, the parser drops it as [`Region::Unparsed`], and the turn ends
+    /// with no answer. Kept to text, the same call comes out as the JSON a
+    /// grammar on the answer asks for.
+    pub fn keep_readable(&self, scores: &mut [f32]) {
+        match self.region() {
+            Region::Kind => {
+                for (id, score) in scores.iter_mut().enumerate() {
+                    if id as u32 != self.thinking && id as u32 != self.text {
+                        *score = f32::NEG_INFINITY;
+                    }
+                }
+            }
+            Region::Header => {
+                if let Some(score) = scores.get_mut(self.tool_json as usize) {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Take the next generated token. A token after the end of the turn is
     /// ignored.
     pub fn feed(&mut self, id: u32) -> Step {
@@ -1459,6 +1485,38 @@ mod tests {
             )),
             plain("x y", "a b")
         );
+    }
+
+    #[test]
+    fn only_the_blocks_the_parser_reads_keep_their_scores() {
+        let vocab = Bytes::new();
+        let id = |text| vocab.id_of_special(text).unwrap() as usize;
+        let (thinking, text, tool) = (
+            id(CONTENT_THINKING),
+            id(CONTENT_TEXT),
+            id(CONTENT_TOOL_JSON),
+        );
+        let len = thinking.max(text).max(tool) + 1;
+        let mut parser = Parser::new(&vocab, Region::Header).unwrap();
+        // Where a header is expected, only the tool-call type goes.
+        let mut scores = vec![1.0f32; len];
+        parser.keep_readable(&mut scores);
+        assert_eq!(scores[tool], f32::NEG_INFINITY);
+        assert_eq!(scores.iter().filter(|s| **s == 1.0).count(), len - 1);
+        // Where a type is expected, thinking and text are all that is left.
+        parser.feed(vocab.id_of_special(MESSAGE_MODEL).unwrap());
+        assert_eq!(parser.region(), Region::Kind);
+        let mut scores = vec![1.0f32; len];
+        parser.keep_readable(&mut scores);
+        assert_eq!(scores[thinking], 1.0);
+        assert_eq!(scores[text], 1.0);
+        assert_eq!(scores.iter().filter(|s| **s == 1.0).count(), 2);
+        // Inside a block nothing is touched.
+        parser.feed(text as u32);
+        assert_eq!(parser.region(), Region::Text);
+        let mut scores = vec![1.0f32; len];
+        parser.keep_readable(&mut scores);
+        assert!(scores.iter().all(|s| *s == 1.0));
     }
 
     #[test]
