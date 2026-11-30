@@ -1,4 +1,6 @@
-# llisp
+<img src="docs/logo.svg" alt="LLisp" width="328">
+
+# LLisp
 
 An LLM Lisp machine: one process, the **shell**, that is the agent harness for
 an AI-capable edge device. The model is the evaluator, capabilities are its
