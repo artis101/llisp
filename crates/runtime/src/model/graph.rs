@@ -52,12 +52,18 @@ const TILED_FROM: usize = 8;
 const TILE_FROM: usize = 4;
 
 /// Whether neighbouring small steps of a layer run as one kernel where
-/// `graph.metal` has one that does what they did, in the same order: the
+/// the kernels have one that does what they did, in the same order: the
 /// same numbers in fewer runs, each of which costs the device a few
-/// microseconds however little it does. Only Metal has those kernels so
-/// far; CUDA's twins are to come, and until then it runs the steps one by
-/// one.
-const MERGED: bool = cfg!(target_os = "macos");
+/// microseconds however little it does. `graph.metal` and `graph.cu` have
+/// the same such kernels, each written for its own device's way of adding
+/// up the steps it stands for.
+const MERGED: bool = true;
+
+/// Whether a head's scores and their softmax take one run,
+/// `attend_softmax`, however many cells it sees. CUDA's, one block a head,
+/// is slower than the two runs it stands for once a head sees more cells
+/// than the block has threads, and runs only up to that many.
+const SOFTMAX_ANY_SPAN: bool = cfg!(target_os = "macos");
 
 /// Where one layer's small tensors are in the constants.
 struct LayerConsts {
@@ -1196,7 +1202,7 @@ impl<'a> Encoder<'a> {
             groups: hp.n_head,
             threads: 256,
         };
-        if MERGED {
+        if MERGED && (SOFTMAX_ANY_SPAN || span <= 256) {
             self.run(
                 "attend_softmax",
                 [Some(keys), Some(scores)],

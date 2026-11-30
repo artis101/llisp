@@ -26,8 +26,8 @@ graph, tokenizer, chat format, grammar-constrained sampling and image
 projector are written here, and the heavy products run in Metal kernels on
 the weights as the file stores them. It was built against llama.cpp as the
 reference and is measured against recordings of it; llama.cpp is not needed
-to run. On an M4 Mac mini it generates about 24 tokens a second with Inkling 2
-Mini, which is what llama.cpp reaches on the same machine. A remote
+to run. On an M4 Mac mini it generates about 30 tokens a second with Inkling 2
+Mini, where llama.cpp reaches about 20 on the same machine. A remote
 `llama-server` can still be used instead, behind the same interface.
 
 ## Run it
@@ -177,12 +177,12 @@ Each of these is a type or a test, not a convention.
   (`inkling2_loop`) and nothing else. A whole position is one batch on the
   GPU; the processor path is kept as the definition it is checked against.
   Every weight is read in the format the file stores it in. A prompt's
-  positions go through the graph up to 512 at a time: about 175 a second
+  positions go through the graph up to 512 at a time: about 185 a second
   on an M4 at short context and about 160 at 4,000 positions, in single
   precision, where llama.cpp reaches about 90 in half precision. With
   `LLISP_HALF` set the batches' products are multiplied in half precision
   too, good to three digits each. Generation is one position at a time,
-  about 24 a second, 18 at 4,000 positions. Images are projected on the
+  about 30 a second, 27 at 1,000 positions. Images are projected on the
   GPU, about a second for a 1280x720 frame. `LLISP_TIMING` prints where
   each turn's time went. Under a grammar, a token the grammar leaves
   no choice about is taken without asking the model, and only the tokens
@@ -192,8 +192,8 @@ Each of these is a type or a test, not a convention.
   it first (288 halved the time on 23 test questions with every answer
   still right), and `LLISP_IMAGE_EXPERTS` has an image's positions
   choose fewer experts (4 kept every answer; 1 did not). The model's file is pinned in memory. On
-  Linux the same graph runs in CUDA kernels, correct and only partly tuned:
-  on a Jetson Orin NX about 7 positions a second one at a time and 36 in
+  Linux the same graph runs in CUDA kernels: on a Jetson Orin NX about 13
+  positions a second one at a time, 11 at 1,000 positions, and 45 in
   batches, and the image projector takes about 5 s for a 1280x720 frame.
 - **Parity is measured, not proven.** Against recordings of llama.cpp the
   engine picks the same next token on 91 of 98 positions of a chat prompt,

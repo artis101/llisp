@@ -59,11 +59,10 @@ struct NormParams {
     uint post;
 };
 
-extern "C" __global__ void norm_rows(float *m, const float *c, const float *, const float *,
-                                     NormParams p, uint step) {
-    POSITION(blockIdx.z)
-    const uint lane = threadIdx.x;
-    const uint at = blockIdx.x * p.n;
+// Row `row` of `p`, by one warp; `m` is the position's already.
+static __device__ __forceinline__ void norm_row(float *m, const float *c, NormParams p, uint row,
+                                                uint lane) {
+    const uint at = row * p.n;
     float sum = 0.0f;
     for (uint i = lane; i < p.n; i += LANES) {
         float v = m[p.src + at + i];
@@ -89,6 +88,69 @@ extern "C" __global__ void norm_rows(float *m, const float *c, const float *, co
     }
 }
 
+extern "C" __global__ void norm_rows(float *m, const float *c, const float *, const float *,
+                                     NormParams p, uint step) {
+    POSITION(blockIdx.z)
+    norm_row(m, c, p, blockIdx.x, threadIdx.x);
+}
+
+// The per-head norms of a layer's q, k, v and rel, four runs of
+// `norm_rows`, as one: a warp for each row of any of them, which does for
+// it what `norm_rows` does. The rows of k and v, once normalized, also
+// join the cache as `store_kv` puts them there (the two extras), so that a
+// layer takes one run for all of it and not five.
+
+struct HeadsParams {
+    NormParams part[4];     // q, k, v, rel
+    uint kv;                // the rows of k, and of v, are kv floats
+    uint pos;               // the batch's first position
+    uint cap;               // positions the caches have room for
+};
+
+extern "C" __global__ void head_norms(float *m, const float *c, __half *keys, __half *values,
+                                      HeadsParams p, uint step) {
+    POSITION(blockIdx.z)
+    const uint lane = threadIdx.x;
+    // Which part the row is in: a choice of whole structs, not an index
+    // into the parameters, which would copy them to local memory first.
+    uint row = blockIdx.x;
+    uint which = 0;
+    NormParams part = p.part[0];
+    if (row >= part.rows) {
+        row -= part.rows;
+        which = 1;
+        part = p.part[1];
+        if (row >= part.rows) {
+            row -= part.rows;
+            which = 2;
+            part = p.part[2];
+            if (row >= part.rows) {
+                row -= part.rows;
+                which = 3;
+                part = p.part[3];
+            }
+        }
+    }
+    if (row >= part.rows) {
+        return;
+    }
+    norm_row(m, c, part, row, lane);
+    if (which == 1 || which == 2) {
+        // What this lane just wrote, as halves: the floats `store_kv`
+        // would read.
+        const ulong pos = p.pos + blockIdx.z;
+        const uint at = row * part.n;
+        for (uint i = lane; i < part.n; i += LANES) {
+            const __half h = __float2half(m[part.dst + at + i]);
+            if (which == 1) {
+                keys[pos * p.kv + at + i] = h;
+            } else {
+                values[(ulong)(at + i) * p.cap + pos] = h;
+            }
+        }
+    }
+}
+
 // The same for one long row, spread over a whole block: a warp can only
 // add up its own 32 lanes, so each writes its part to memory the block
 // shares and every thread adds the parts.
@@ -103,10 +165,9 @@ extern "C" __global__ void norm_rows(float *m, const float *c, const float *, co
 #define SPREAD 12
 
 
-extern "C" __global__ void norm_wide(float *m, const float *c, const float *, const float *,
-                                     NormParams p, uint step) {
-    __shared__ float part[WIDE_GROUPS];
-    POSITION(blockIdx.z)
+// The row of `p`, by the whole block; `m` is the position's already.
+static __device__ __forceinline__ void norm_long(float *m, const float *c, NormParams p,
+                                                 float *part) {
     const uint tid = threadIdx.x;
     const uint lane = tid % LANES;
     const uint sg = tid / LANES;
@@ -179,6 +240,32 @@ extern "C" __global__ void norm_wide(float *m, const float *c, const float *, co
     }
 }
 
+extern "C" __global__ void norm_wide(float *m, const float *c, const float *, const float *,
+                                     NormParams p, uint step) {
+    __shared__ float part[WIDE_GROUPS];
+    POSITION(blockIdx.z)
+    norm_long(m, c, p, part);
+}
+
+// Up to three long rows at once, the three inputs of a layer's attention:
+// a block for each, which does what `norm_wide` does for it, with as many
+// threads.
+
+struct WidesParams {
+    NormParams part[3];
+};
+
+extern "C" __global__ void norm_wides(float *m, const float *c, const float *, const float *,
+                                      WidesParams p, uint step) {
+    __shared__ float part[WIDE_GROUPS];
+    const uint which = blockIdx.x;
+    if (which >= 3) {
+        return;
+    }
+    POSITION(blockIdx.z)
+    norm_long(m, c, which == 0 ? p.part[0] : which == 1 ? p.part[1] : p.part[2], part);
+}
+
 // ---------------------------------------------------------------------
 // Attention over depth. One wide block per query. Each of up to 8 states
 // is `e` floats in m, normalized already but for the last, which is
@@ -199,13 +286,12 @@ struct MixParams {
 // Up to eight states of up to SPREAD values a thread are read all at once
 // and kept; a longer state is read as it is needed.
 static __device__ __forceinline__ void depth_mix_held(float *m, const float *c, MixParams p,
-                                                      float *part) {
+                                                      float *part, uint q) {
     const uint tid = threadIdx.x;
     const uint lane = tid % LANES;
     const uint sg = tid / LANES;
     const uint groups = blockDim.x / LANES;
     const uint threads = blockDim.x;
-    const uint q = blockIdx.x;
     const float *query = c + p.query + q * p.e;
     const uint last = p.states - 1;
     float v[8][SPREAD];
@@ -297,12 +383,11 @@ static __device__ __forceinline__ void depth_mix_held(float *m, const float *c, 
     }
 }
 
-extern "C" __global__ void depth_mix(float *m, const float *c, const float *, const float *,
-                                     MixParams p, uint step) {
-    __shared__ float part[8 * WIDE_GROUPS];
-    POSITION(blockIdx.z)
+// Query `q`, by the whole block; `m` is the position's already.
+static __device__ __forceinline__ void mix_query(float *m, const float *c, MixParams p,
+                                                 float *part, uint q) {
     if (p.e <= SPREAD * blockDim.x) {
-        depth_mix_held(m, c, p, part);
+        depth_mix_held(m, c, p, part, q);
         return;
     }
     const uint tid = threadIdx.x;
@@ -310,7 +395,6 @@ extern "C" __global__ void depth_mix(float *m, const float *c, const float *, co
     const uint sg = tid / LANES;
     const uint groups = blockDim.x / LANES;
     const uint threads = blockDim.x;
-    const uint q = blockIdx.x;
     const float *query = c + p.query + q * p.e;
     // The last state's norm, added up as `norm_wide` adds it.
     const uint last = p.states - 1;
@@ -369,6 +453,13 @@ extern "C" __global__ void depth_mix(float *m, const float *c, const float *, co
     }
 }
 
+extern "C" __global__ void depth_mix(float *m, const float *c, const float *, const float *,
+                                     MixParams p, uint step) {
+    __shared__ float part[8 * WIDE_GROUPS];
+    POSITION(blockIdx.z)
+    mix_query(m, c, p, part, blockIdx.x);
+}
+
 // ---------------------------------------------------------------------
 // The loop's gate. One thread per value. With `narrow`, its matrices
 // (and DOWN's, for `control_down`) are BF16 in the first extra, `n`,
@@ -417,12 +508,13 @@ struct DownParams {
 // norms that the one-warp loop finds at its steps g and g + DOWN_WARPS,
 // and the first warp adds them up in the same order and finds the row.
 #define DOWN_WARPS 4
-extern "C" __global__ void control_down(float *m, const float *c, const ushort *n, const float *,
-                                        DownParams p, uint step) {
-    __shared__ float part[2][NORM_GROUPS];
+
+// Row `row` of `p`, by the whole block.
+static __device__ __forceinline__ void down_row(float *m, const float *c, const ushort *n,
+                                                DownParams p, uint step, float (*part)[NORM_GROUPS],
+                                                uint row) {
     const uint lane = threadIdx.x % LANES;
     const uint g = threadIdx.x / LANES;
-    const uint row = blockIdx.x;
     const float *w = c + p.weight + (ulong)row * 2 * p.e;
     const ushort *w16 = n + p.weight + (ulong)row * 2 * p.e;
     for (uint b = 0; b < p.batch; b++) {
@@ -487,22 +579,55 @@ extern "C" __global__ void control_down(float *m, const float *c, const ushort *
     }
 }
 
+extern "C" __global__ void control_down(float *m, const float *c, const ushort *n, const float *,
+                                        DownParams p, uint step) {
+    __shared__ float part[2][NORM_GROUPS];
+    down_row(m, c, n, p, step, part, blockIdx.x);
+}
+
+// The three gates on a layer's attention inputs, three runs of
+// `control_down`, as one: the first's `rank` rows, then the second's, then
+// the third's, a block each as there.
+
+struct DownsParams {
+    DownParams part[3];
+};
+
+extern "C" __global__ void control_downs(float *m, const float *c, const ushort *n, const float *,
+                                         DownsParams p, uint step) {
+    __shared__ float part[2][NORM_GROUPS];
+    const uint rank = p.part[0].rank;
+    const uint which = blockIdx.x / rank;
+    if (which >= 3) {
+        return;
+    }
+    const DownParams mine = which == 0 ? p.part[0] : which == 1 ? p.part[1] : p.part[2];
+    down_row(m, c, n, mine, step, part, blockIdx.x % rank);
+}
+
 // Most a block of `control` stages: its rows of both BF16 matrices, read
 // in whole lines, as floats a row and one apart (so that thread t reading
 // its row's value r never queues behind another for a bank).
 #define CONTROL_RANK 64
 #define CONTROL_THREADS 64
 
-extern "C" __global__ void control(float *m, const float *c, const ushort *n, const float *,
-                                   ControlParams p, uint step) {
-    __shared__ float staged[2][CONTROL_THREADS][CONTROL_RANK + 1];
-    __shared__ float gs[CONTROL_RANK];
-    const uint i = FLAT_X;
-    POSITION(blockIdx.z)
+// The memory a block of `control` shares.
+struct ControlStage {
+    float staged[2][CONTROL_THREADS][CONTROL_RANK + 1];
+    float gs[CONTROL_RANK];
+};
+
+// The values of block `block` of `p`; `m` is the position's already.
+static __device__ __forceinline__ void control_block(float *m, const float *c, const ushort *n,
+                                                     ControlParams p, ControlStage &stage,
+                                                     uint block) {
+    float (*staged)[CONTROL_THREADS][CONTROL_RANK + 1] = stage.staged;
+    float *gs = stage.gs;
+    const uint i = block * blockDim.x + threadIdx.x;
     const bool staging = p.narrow != 0 && p.rank <= CONTROL_RANK && blockDim.x == CONTROL_THREADS;
     if (staging) {
         // The block's rows are one run of rows * rank halves in each.
-        const uint first = blockIdx.x * CONTROL_THREADS;
+        const uint first = block * CONTROL_THREADS;
         const uint rows = min((uint)CONTROL_THREADS, p.e - first);
         const ushort *gain = n + p.gain + first * p.rank;
         const ushort *forget = n + p.forget + first * p.rank;
@@ -571,6 +696,35 @@ extern "C" __global__ void control(float *m, const float *c, const ushort *n, co
     m[p.dst + i] = (cur - tanhf(forget) * cur) + tanhf(gain) * m[p.message + i];
 }
 
+extern "C" __global__ void control(float *m, const float *c, const ushort *n, const float *,
+                                   ControlParams p, uint step) {
+    __shared__ ControlStage stage;
+    POSITION(blockIdx.z)
+    control_block(m, c, n, p, stage, blockIdx.x);
+}
+
+// The gates on a layer's three attention inputs, three runs of `control`,
+// as one: the first's blocks, then the second's, then the third's, each
+// block doing what it does in `control`. cuda.rs gives each part its own
+// whole blocks, so that a block's rows are all of one part.
+
+struct ControlsParams {
+    ControlParams part[3];
+};
+
+extern "C" __global__ void controls(float *m, const float *c, const ushort *n, const float *,
+                                    ControlsParams p, uint step) {
+    __shared__ ControlStage stage;
+    const uint per = (p.part[0].e + blockDim.x - 1) / blockDim.x;
+    const uint which = blockIdx.x / per;
+    if (which >= 3) {
+        return;
+    }
+    POSITION(blockIdx.z)
+    const ControlParams mine = which == 0 ? p.part[0] : which == 1 ? p.part[1] : p.part[2];
+    control_block(m, c, n, mine, stage, blockIdx.x % per);
+}
+
 // ---------------------------------------------------------------------
 // The causal convolution over the last four inputs of each channel, with
 // its residual. One thread per channel and position.
@@ -599,14 +753,9 @@ struct ConvParams {
     uint batch;     // positions, for `conv_keep`
 };
 
-extern "C" __global__ void conv(float *m, const float *c, float *history, const float *,
-                                ConvParams p, uint step) {
-    const uint ch = FLAT_X;
-    if (ch >= p.channels) {
-        return;
-    }
-    const uint b = blockIdx.z;
-    POSITION(b)
+// Channel `ch` of position `b`, whose memory `m` is already.
+static __device__ __forceinline__ void conv_channel(float *m, const float *c, float *history,
+                                                    ConvParams p, uint step, uint ch, uint b) {
     float *cell = history + (p.history + ch) * 3;
     const float *mine = m + p.src + ch;
     const float cur = mine[0];
@@ -629,6 +778,126 @@ extern "C" __global__ void conv(float *m, const float *c, float *history, const 
         cell[0] = x1;
         cell[1] = x2;
         cell[2] = cur;
+    }
+}
+
+extern "C" __global__ void conv(float *m, const float *c, float *history, const float *,
+                                ConvParams p, uint step) {
+    const uint ch = FLAT_X;
+    if (ch >= p.channels) {
+        return;
+    }
+    POSITION(blockIdx.z)
+    conv_channel(m, c, history, p, step, ch, blockIdx.z);
+}
+
+// Two convolutions side by side, a layer's of k and of v, in one run: the
+// first's channels, then the second's, each thread doing what `conv` does
+// for its channel.
+
+struct ConvPair {
+    ConvParams part[2];
+};
+
+extern "C" __global__ void conv_pair(float *m, const float *c, float *history, const float *,
+                                     ConvPair p, uint step) {
+    uint ch = FLAT_X;
+    const bool second = ch >= p.part[0].channels;
+    const ConvParams mine = second ? p.part[1] : p.part[0];
+    if (second) {
+        ch -= p.part[0].channels;
+    }
+    if (ch >= mine.channels) {
+        return;
+    }
+    POSITION(blockIdx.z)
+    conv_channel(m, c, history, mine, step, ch, blockIdx.z);
+}
+
+// ---------------------------------------------------------------------
+// `depth_mix` with the small steps next to it in the same run, for one
+// position alone, whose steps then take a run each for very little work.
+// Before the mix, where there is one query and so one block: the
+// convolution whose output is the mix's last state, as `conv` does it
+// (`conv.channels` 0 for none), and the norm of a block that starts there,
+// one of the mix's states, as `norm_wide` does it (`block.src` NONE for
+// none). After it: each query's output normalized as `norm_wide` does
+// (`post[q].src` NONE for none). The block has the threads `depth_mix` and
+// `norm_wide` have, so each sum is added up as there. What one step writes
+// the next reads only after a barrier on the whole block.
+
+struct MixPlusParams {
+    MixParams mix;
+    ConvParams conv;
+    NormParams block;
+    NormParams post[3];
+};
+
+// Channels a thread of `depth_mix_plus` reads for at once: one by one,
+// each channel's reads would wait for the one before's writes.
+#define CONV_SPREAD 4
+
+extern "C" __global__ void depth_mix_plus(float *m, const float *c, float *history, const float *,
+                                          MixPlusParams p, uint step) {
+    __shared__ float part[8 * WIDE_GROUPS];
+    const uint threads = blockDim.x;
+    const uint q = blockIdx.x;
+    if (q >= 3) {
+        return;
+    }
+    const ConvParams conv = p.conv;
+    for (uint ch0 = threadIdx.x; ch0 < conv.channels; ch0 += CONV_SPREAD * threads) {
+        float4 x[CONV_SPREAD], w[CONV_SPREAD], t[CONV_SPREAD];
+        float add[CONV_SPREAD];
+        #pragma unroll
+        for (uint k = 0; k < CONV_SPREAD; k++) {
+            const uint ch = ch0 + k * threads;
+            if (ch < conv.channels) {
+                const float *cell = history + (conv.history + ch) * 3;
+                x[k] = make_float4(cell[0], cell[1], cell[2], m[conv.src + ch]);
+                w[k] = x4(c + conv.weight + ch * 4);
+                if (conv.taps != NONE) {
+                    t[k] = x4(m + conv.taps + (ch / conv.per_head) * 4);
+                }
+                if (conv.add != NONE) {
+                    add[k] = m[conv.add + ch];
+                }
+            }
+        }
+        #pragma unroll
+        for (uint k = 0; k < CONV_SPREAD; k++) {
+            const uint ch = ch0 + k * threads;
+            if (ch < conv.channels) {
+                // What `conv_channel` does with these, for position 0 of
+                // a batch of one.
+                const float4 xk = x[k];
+                float sum = dot(xk, w[k]);
+                if (conv.taps != NONE) {
+                    sum += dot(make_float4(xk.w, xk.z, xk.y, xk.x), t[k]);
+                }
+                float out = (xk.w + sum) * conv.scale;
+                if (conv.add != NONE) {
+                    out += add[k];
+                }
+                m[conv.dst + ch] = out;
+                if (conv.batch == 1) {
+                    float *cell = history + (conv.history + ch) * 3;
+                    cell[0] = xk.y;
+                    cell[1] = xk.z;
+                    cell[2] = xk.w;
+                }
+            }
+        }
+    }
+    if (p.block.src != NONE) {
+        norm_long(m, c, p.block, part);
+    }
+    __syncthreads();
+    mix_query(m, c, p.mix, part, q);
+    const NormParams post = q == 0 ? p.post[0] : q == 1 ? p.post[1] : p.post[2];
+    if (post.src != NONE) {
+        __syncthreads();
+        norm_long(m, c, post, part);
     }
 }
 
@@ -821,18 +1090,18 @@ extern "C" __global__ void attend_scores(float *m, const float *c, const __half 
 
 // One wide block per head and position: its scores become softmax
 // weights.
-extern "C" __global__ void attend_weights(float *, const float *, float *scratch, const float *,
-                                          AttendParams p, uint) {
-    __shared__ float part[WIDE_GROUPS];
+// Head `h` of position `z`'s scores become weights, by the whole block.
+static __device__ __forceinline__ void weights_row(float *scratch, AttendParams p, float *part,
+                                                   uint h, uint z) {
     const uint tid = threadIdx.x;
     const uint lane = tid % LANES;
     const uint sg = tid / LANES;
     const uint groups = blockDim.x / LANES;
     const uint threads = blockDim.x;
-    const uint pos = p.pos + blockIdx.z;
+    const uint pos = p.pos + z;
     const uint oldest = oldest_of(pos, p.window);
     const uint count = pos - oldest + 1;
-    float *all = scratch + ((ulong)blockIdx.z * p.heads + blockIdx.x) * p.span;
+    float *all = scratch + ((ulong)z * p.heads + h) * p.span;
     float *row = all + (oldest - p.base);
     float top = -INFINITY_F;
     for (uint i = tid; i < count; i += threads) {
@@ -872,6 +1141,66 @@ extern "C" __global__ void attend_weights(float *, const float *, float *scratch
             all[i] = 0.0f;
         }
     }
+}
+
+extern "C" __global__ void attend_weights(float *, const float *, float *scratch, const float *,
+                                          AttendParams p, uint) {
+    __shared__ float part[WIDE_GROUPS];
+    weights_row(scratch, p, part, blockIdx.x, blockIdx.z);
+}
+
+// Both, in one run: one wide block per head and position finds the scores
+// of its row, a thread a cell as `attend_scores` finds each (the same sums
+// in the same order, whichever way the key is read), and once they are
+// all written makes them weights as `attend_weights` does with as many
+// threads.
+extern "C" __global__ void attend_softmax(float *m, const float *c, const __half *keys,
+                                          float *scratch, AttendParams p, uint step) {
+    __shared__ float part[WIDE_GROUPS];
+    const uint z = blockIdx.z;
+    const uint h = blockIdx.x;
+    const uint pos = p.pos + z;
+    const uint oldest = oldest_of(pos, p.window);
+    m += (ulong)z * step;
+    const __half *head_keys = keys + (h / p.share) * p.d;
+    // Four halves in one read where every key's start is on a boundary of
+    // eight bytes.
+    const bool wide = ((((size_t)head_keys | ((size_t)p.kv * 2)) & 7) == 0) && p.d % 4 == 0;
+    for (uint x = threadIdx.x; x < p.span; x += blockDim.x) {
+        const uint p0 = p.base + x;
+        if (p0 < oldest || p0 > pos || h >= p.heads) {
+            continue;
+        }
+        float *cell = scratch + ((ulong)z * p.heads + h) * p.span + x;
+        float score = *cell;
+        if (p.dot != 0) {
+            const float *q = m + p.q + h * p.d;
+            const __half *key = head_keys + (ulong)p0 * p.kv;
+            score = 0.0f;
+            if (wide) {
+                const uint2 *key8 = (const uint2 *)key;
+                for (uint i = 0; i < p.d; i += 4) {
+                    score += dot(x4(q + i), halves4_of(key8[i / 4]));
+                }
+            } else {
+                for (uint i = 0; i < p.d; i += 4) {
+                    score += dot(x4(q + i), halves4(key + i));
+                }
+            }
+            score *= p.kq_scale;
+        }
+        const uint distance = pos - p0;
+        if (distance < p.extent) {
+            const float *b = c + p.bias + distance * p.n_rel;
+            const float *r = m + p.r + h * p.n_rel;
+            for (uint i = 0; i < p.n_rel; i++) {
+                score += b[i] * r[i];
+            }
+        }
+        *cell = score - m[p.sinks + h];
+    }
+    __syncthreads();
+    weights_row(scratch, p, part, h, z);
 }
 
 // One block of a warp per VALUE_ROWS (value index, head) pairs and
@@ -1195,4 +1524,28 @@ extern "C" __global__ void weighted_sum_at(float *m, const float *, const float 
         sum += m[p.src + e * p.width + at] * m[p.weights + e];
     }
     m[p.dst + at] = sum;
+}
+
+// That sum, then the convolution that follows it, for one position alone:
+// a thread per value does what `weighted_sum_at` and then `conv` do for
+// it, and the convolution reads the sum this thread wrote. `p.conv.src` is
+// `p.sum.dst`, and `p.sum.width` is `p.conv.channels`.
+
+struct SumConvParams {
+    SumParams sum;
+    ConvParams conv;
+};
+
+extern "C" __global__ void weighted_sum_conv(float *m, const float *c, float *history,
+                                             const float *, SumConvParams p, uint step) {
+    const uint at = FLAT_X;
+    if (at >= p.sum.width) {
+        return;
+    }
+    float sum = 0.0f;
+    for (uint e = 0; e < p.sum.experts; e++) {
+        sum += m[p.sum.src + e * p.sum.width + at] * m[p.sum.weights + e];
+    }
+    m[p.sum.dst + at] = sum;
+    conv_channel(m, c, history, p.conv, step, at, 0);
 }

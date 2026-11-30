@@ -160,15 +160,22 @@ const OTHER: &[(&str, &str)] = &[
 /// The kernels of `graph.cu`, by name.
 const GRAPH: &[&str] = &[
     "norm_rows",
+    "head_norms",
     "norm_wide",
+    "norm_wides",
     "depth_mix",
+    "depth_mix_plus",
     "control_down",
+    "control_downs",
     "control",
+    "controls",
     "conv",
+    "conv_pair",
     "conv_keep",
     "store_kv",
     "attend_scores",
     "attend_weights",
+    "attend_softmax",
     "attend_values",
     "attend_gate",
     "softcap",
@@ -176,6 +183,7 @@ const GRAPH: &[&str] = &[
     "bucket",
     "situ_at",
     "weighted_sum_at",
+    "weighted_sum_conv",
 ];
 
 /// The kernels of `vit.cu`, the vision encoder's steps, by name. They run
@@ -586,6 +594,11 @@ unsafe impl Sync for Weights {}
 #[derive(Clone, Copy)]
 struct Kernel(Handle);
 
+// SAFETY: a handle into a module the context keeps loaded, which any
+// thread may launch once it has made the context its own.
+unsafe impl Send for Kernel {}
+unsafe impl Sync for Kernel {}
+
 pub struct Gpu {
     context: Arc<Context>,
     name: String,
@@ -654,6 +667,46 @@ fn compile(context: &Context, source: &str, names: &[&str]) -> Result<Vec<Kernel
             check(code, name).map_err(|_| failed(name, "the source has no such kernel"))?;
             Ok(Kernel(function))
         })
+        .collect()
+}
+
+/// `compile` for each of `jobs`, (source, kernel names), on as many
+/// threads as there are processor cores: compiling is most of what opening
+/// the device takes when the cache is empty, each source compiles on its
+/// own, and the runtime compiler and the driver may be called from several
+/// threads at once. The kernels in the jobs' order.
+fn compile_all(
+    context: &Context,
+    jobs: &[(String, Vec<&'static str>)],
+) -> Result<Vec<Vec<Kernel>>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<std::sync::OnceLock<Result<Vec<Kernel>>>> =
+        jobs.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(jobs.len());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                // Modules load into the context, which is to be this
+                // thread's first.
+                let entered = context.enter();
+                loop {
+                    let job = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((source, names)) = jobs.get(job) else {
+                        break;
+                    };
+                    let result = match &entered {
+                        Ok(()) => compile(context, source, names),
+                        Err(_) => Err(failed("open", "the context could not be entered")),
+                    };
+                    let _ = done[job].set(result);
+                }
+            });
+        }
+    });
+    done.into_iter()
+        .map(|result| result.into_inner().expect("every job is compiled"))
         .collect()
 }
 
@@ -776,8 +829,22 @@ impl Gpu {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let context = Arc::new(Context { api, context });
-        let mut matvec = HashMap::new();
-        let mut matmat = HashMap::new();
+        // Every source to compile, with the kernels to take from it, first;
+        // then all of them at once, a source to a processor core. The
+        // graph's and the vision encoder's take longest, and go first so as
+        // not to be the last ones running.
+        let graph = include_str!("../kernels/cuda/graph.cu");
+        let vit = include_str!("../kernels/cuda/vit.cu");
+        let mut jobs: Vec<(String, Vec<&'static str>)> = vec![
+            (graph.to_string(), GRAPH.to_vec()),
+            (vit.to_string(), VIT.to_vec()),
+        ];
+        // For each format and size: its fewest rows and rows to a warp,
+        // and where its two kernels come from, as (job, kernel of that
+        // job), and its kernel for batches, if any.
+        type At = (usize, usize);
+        type Place = (usize, usize, At, At, Option<At>);
+        let mut places: Vec<Vec<Place>> = Vec::new();
         for kernel in MATVEC {
             // X_ALIGNED in common.cuh: the kernel for inputs anywhere, and
             // the one for inputs on boundaries of four floats; and each for
@@ -792,40 +859,76 @@ impl Gpu {
                     kernel.prelude, kernel.source
                 )
             };
+            // A source that never reads its inputs with X4 or X8 is the
+            // same whatever X_ALIGNED says: once is enough.
+            let reads = |what: &str| kernel.prelude.contains(what) || kernel.source.contains(what);
+            let by_alignment = reads("X4(") || reads("X8(") || reads("X_ALIGNED");
             let sizes = match kernel.sizes {
                 [] => &[(0, kernel.rows)][..],
                 sizes => sizes,
             };
             let mut built = Vec::new();
             for &(from, rows) in sizes {
-                let any = if kernel.tiled && from == 0 {
+                let any = jobs.len();
+                let batches = kernel.tiled && from == 0;
+                if batches {
                     let source = format!("{}\n{MATMAT}", source(0, rows));
-                    let both = compile(&context, &source, &[kernel.name, "matmat"])?;
-                    matmat.insert(kernel.format, both[1]);
-                    both[0]
+                    jobs.push((source, vec![kernel.name, "matmat"]));
                 } else {
-                    compile(&context, &source(0, rows), &[kernel.name])?[0]
+                    jobs.push((source(0, rows), vec![kernel.name]));
+                }
+                let aligned = if by_alignment {
+                    jobs.push((source(1, rows), vec![kernel.name]));
+                    (jobs.len() - 1, 0)
+                } else {
+                    (any, 0)
                 };
-                let aligned = compile(&context, &source(1, rows), &[kernel.name])?[0];
-                built.push(Built {
-                    from,
-                    rows,
-                    any,
-                    aligned,
-                });
+                built.push((from, rows, (any, 0), aligned, batches.then_some((any, 1))));
             }
+            places.push(built);
+        }
+        // OTHER's kernels, one job for each source they share.
+        let mut other_at = Vec::new();
+        for &(source, function) in OTHER {
+            let job = match jobs.iter().position(|(text, _)| text == source) {
+                Some(job) => job,
+                None => {
+                    jobs.push((source.to_string(), Vec::new()));
+                    jobs.len() - 1
+                }
+            };
+            other_at.push((job, jobs[job].1.len()));
+            jobs[job].1.push(function);
+        }
+        let compiled = compile_all(&context, &jobs)?;
+        let at = |(job, which): At| compiled[job][which];
+        let mut matvec = HashMap::new();
+        let mut matmat = HashMap::new();
+        for (kernel, built) in MATVEC.iter().zip(places) {
+            let built = built
+                .into_iter()
+                .map(|(from, rows, any, aligned, batches)| {
+                    if let Some(batches) = batches {
+                        matmat.insert(kernel.format, at(batches));
+                    }
+                    Built {
+                        from,
+                        rows,
+                        any: at(any),
+                        aligned: at(aligned),
+                    }
+                })
+                .collect();
             matvec.insert(kernel.format, (kernel.align, built));
         }
         let mut other = HashMap::new();
-        for &(source, function) in OTHER {
-            other.insert(function, compile(&context, source, &[function])?[0]);
+        for (&(_, function), &place) in OTHER.iter().zip(&other_at) {
+            other.insert(function, at(place));
         }
-        let graph = include_str!("../kernels/cuda/graph.cu");
-        for (&function, kernel) in GRAPH.iter().zip(compile(&context, graph, GRAPH)?) {
+        for (&function, &kernel) in GRAPH.iter().zip(&compiled[0]) {
             other.insert(function, kernel);
         }
-        let vit = include_str!("../kernels/cuda/vit.cu");
-        for (&function, kernel) in VIT.iter().zip(compile(&context, vit, VIT)?) {
+        for (&function, &kernel) in VIT.iter().zip(&compiled[1]) {
             other.insert(function, kernel);
         }
         let floats = |value: f32| -> Result<Floats> {
@@ -1202,8 +1305,10 @@ impl Batch<'_> {
         ];
         let (grid, threads) = match grid {
             // `control_down` finds its norms with four warps at once:
-            // `DOWN_WARPS` in graph.cu.
-            Grid::Groups(groups) if kernel == "control_down" => ((groups, 1, depth), 4 * LANES),
+            // `DOWN_WARPS` in graph.cu; and so does `control_downs`.
+            Grid::Groups(groups) if kernel.starts_with("control_down") => {
+                ((groups, 1, depth), 4 * LANES)
+            }
             // `attend_values` takes four value rows to a warp, when the
             // rows divide so: `VALUE_ROWS` in graph.cu.
             Grid::Groups(groups) if kernel == "attend_values" && groups.is_multiple_of(4) => {
@@ -1213,6 +1318,11 @@ impl Batch<'_> {
             Grid::Wide { groups, threads } => ((groups, 1, depth), threads),
             Grid::Plane { width, height } => {
                 ((width.div_ceil(FLAT), height.min(GRID_HEIGHT), depth), FLAT)
+            }
+            // `controls` takes three runs of `control`, and each its own
+            // blocks: a block stages the rows of one gate.
+            Grid::Threads(threads) if kernel == "controls" => {
+                ((3 * (threads / 3).div_ceil(FLAT), 1, depth), FLAT)
             }
             Grid::Threads(threads) => ((threads.div_ceil(FLAT), 1, depth), FLAT),
         };
