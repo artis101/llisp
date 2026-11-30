@@ -10,10 +10,11 @@
 // kernel_mul_mv_iq2_s_f32 (ggml-metal, mul_mv.metal, MIT).
 
 #ifndef IQ2_S_ROWS
-#define IQ2_S_ROWS 2
+#define IQ2_S_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_iq2_s(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 7) matvec_iq2_s(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(IQ2_S_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 82;
@@ -34,7 +35,7 @@ extern "C" __global__ void matvec_iq2_s(MATVEC_ARGS) {
         const float *xb = x + 8 * lane;
         for (uint b = 0; b < blocks; b++, xb += 256) {
             float4 lo, hi;
-            x8(xb, lo, hi);
+            X8(xb, lo, hi);
             #pragma unroll
             for (int i = 0; i < IQ2_S_ROWS; i++) {
                 const uchar *block = r[i] + b * 82;
@@ -42,13 +43,14 @@ extern "C" __global__ void matvec_iq2_s(MATVEC_ARGS) {
                 const uint2 grid = iq2s_grid[index];
                 const uint signs = block[34 + lane];
                 const uint s = (block[74 + g] >> nibble) & 15u;
-                const float part = dot(lo, signed4(grid.x, signs)) + dot(hi, signed4(grid.y, signs >> 4));
+                const float part = dot(lo, tiny4(grid.x, sign_bytes(signs)))
+                                 + dot(hi, tiny4(grid.y, sign_bytes(signs >> 4)));
                 sum[i] += half_even(block) * (0.5f + (float)s) * part;
             }
         }
         #pragma unroll
         for (int i = 0; i < IQ2_S_ROWS; i++) {
-            sum[i] *= 0.25f;
+            sum[i] *= 0.25f * TINY_UNSCALE;
         }
         write_rows<IQ2_S_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END

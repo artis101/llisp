@@ -20,7 +20,8 @@
 #define IQ1_S_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_iq1_s(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 10) matvec_iq1_s(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(IQ1_S_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 50;
@@ -39,7 +40,7 @@ extern "C" __global__ void matvec_iq1_s(MATVEC_ARGS) {
         const float *xb = x + 8 * lane;
         for (uint b = 0; b < blocks; b++, xb += 256) {
             float4 lo, hi;
-            x8(xb, lo, hi);
+            X8(xb, lo, hi);
             const float4 both = lo + hi;
             const float sumx = (both.x + both.y) + (both.z + both.w);
             #pragma unroll

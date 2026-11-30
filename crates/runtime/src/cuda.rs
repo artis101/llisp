@@ -53,8 +53,15 @@ struct Matvec {
     /// (`mm.cu`) is built on.
     tiled: bool,
     /// Rows to a warp: `MATVEC_JOB_ROWS` in `common.cuh`, 1 for a kernel
-    /// built on `MATVEC_JOB`.
+    /// built on `MATVEC_JOB`. The source is compiled with its
+    /// `<NAME>_ROWS` set to this.
     rows: usize,
+    /// Rows to a warp by the size of the matrix, where that is not the
+    /// same for all: (fewest rows of a matrix, rows to a warp), the
+    /// smallest first. A warp that takes more rows reads each input once
+    /// for more of them, but a matrix of few rows then has too few warps
+    /// to fill the device.
+    sizes: &'static [(usize, usize)],
 }
 
 impl Matvec {
@@ -68,6 +75,7 @@ impl Matvec {
             align: 1,
             tiled: false,
             rows: 1,
+            sizes: &[],
         }
     }
 
@@ -83,6 +91,10 @@ impl Matvec {
         Matvec { rows, ..self }
     }
 
+    const fn sizes(self, sizes: &'static [(usize, usize)]) -> Matvec {
+        Matvec { sizes, ..self }
+    }
+
     const fn tiled(self) -> Matvec {
         Matvec {
             tiled: true,
@@ -94,7 +106,7 @@ impl Matvec {
 /// The matvec kernel for each weight format that has one.
 #[rustfmt::skip]
 const MATVEC: &[Matvec] = &[
-    Matvec::new(Format::Q8_0, include_str!("../kernels/cuda/q8_0.cu"), "matvec_q8_0").align(2).rows(4).tiled(),
+    Matvec::new(Format::Q8_0, include_str!("../kernels/cuda/q8_0.cu"), "matvec_q8_0").align(2).sizes(&[(0, 1), (1024, 4)]).tiled(),
     Matvec::new(Format::F16, include_str!("../kernels/cuda/f16.cu"), "matvec_f16").align(2).tiled(),
     Matvec::new(Format::F32, include_str!("../kernels/cuda/f32.cu"), "matvec_f32").align(4).tiled(),
     Matvec::new(Format::Bf16, include_str!("../kernels/cuda/bf16.cu"), "matvec_bf16").align(2).tiled(),
@@ -105,12 +117,25 @@ const MATVEC: &[Matvec] = &[
     Matvec::new(Format::Iq1S, include_str!("../kernels/cuda/iq1_s.cu"), "matvec_iq1_s").prelude(include_str!("../kernels/cuda/iq1_s_grid.cuh")).align(2).rows(4).tiled(),
     Matvec::new(Format::Iq2Xxs, include_str!("../kernels/cuda/iq2_xxs.cu"), "matvec_iq2_xxs").prelude(include_str!("../kernels/cuda/iq2_xxs_grid.cuh")).align(2).rows(4).tiled(),
     Matvec::new(Format::Iq2Xs, include_str!("../kernels/cuda/iq2_xs.cu"), "matvec_iq2_xs").prelude(include_str!("../kernels/cuda/iq2_xs_grid.cuh")).align(2).rows(4).tiled(),
-    Matvec::new(Format::Iq2S, include_str!("../kernels/cuda/iq2_s.cu"), "matvec_iq2_s").prelude(include_str!("../kernels/cuda/iq2_s_grid.cuh")).align(2).rows(2).tiled(),
-    Matvec::new(Format::Q4K, include_str!("../kernels/cuda/q4_k.cu"), "matvec_q4_k").align(4).rows(4).tiled(),
+    Matvec::new(Format::Iq2S, include_str!("../kernels/cuda/iq2_s.cu"), "matvec_iq2_s").prelude(include_str!("../kernels/cuda/iq2_s_grid.cuh")).align(2).rows(4).tiled(),
+    Matvec::new(Format::Q4K, include_str!("../kernels/cuda/q4_k.cu"), "matvec_q4_k").align(8).sizes(&[(0, 2), (1024, 4), (65536, 8)]).tiled(),
     Matvec::new(Format::Q5K, include_str!("../kernels/cuda/q5_k.cu"), "matvec_q5_k").align(4).rows(4).tiled(),
-    Matvec::new(Format::Q6K, include_str!("../kernels/cuda/q6_k.cu"), "matvec_q6_k").align(2).rows(4).tiled(),
+    Matvec::new(Format::Q6K, include_str!("../kernels/cuda/q6_k.cu"), "matvec_q6_k").align(2).sizes(&[(0, 2), (1024, 4)]).tiled(),
     Matvec::new(Format::Iq3Xxs, include_str!("../kernels/cuda/iq3_xxs.cu"), "matvec_iq3_xxs").prelude(include_str!("../kernels/cuda/iq3_xxs_grid.cuh")).align(2).rows(4).tiled(),
 ];
+
+/// A format's matvec kernel as built for one size of matrix.
+#[derive(Clone, Copy)]
+struct Built {
+    /// The fewest rows of a matrix it is for.
+    from: usize,
+    /// Rows to a warp.
+    rows: usize,
+    /// For inputs anywhere.
+    any: Kernel,
+    /// For inputs on boundaries of four floats.
+    aligned: Kernel,
+}
 
 /// The kernel for batches, compiled after a format's own source.
 const MATMAT: &str = include_str!("../kernels/cuda/mm.cu");
@@ -566,7 +591,9 @@ pub struct Gpu {
     name: String,
     /// Each format's kernel, the alignment its weights need and its rows
     /// to a warp.
-    matvec: HashMap<Format, (Kernel, usize, usize)>,
+    /// For each format: the alignment its weights need, and its kernels
+    /// by the fewest rows they are for.
+    matvec: HashMap<Format, (usize, Vec<Built>)>,
     /// The kernel for batches, for each format it is built for.
     matmat: HashMap<Format, Kernel>,
     other: HashMap<&'static str, Kernel>,
@@ -752,16 +779,42 @@ impl Gpu {
         let mut matvec = HashMap::new();
         let mut matmat = HashMap::new();
         for kernel in MATVEC {
-            let source = format!("{}\n{}", kernel.prelude, kernel.source);
-            if kernel.tiled {
-                let source = format!("{source}\n{MATMAT}");
-                let built = compile(&context, &source, &[kernel.name, "matmat"])?;
-                matvec.insert(kernel.format, (built[0], kernel.align, kernel.rows));
-                matmat.insert(kernel.format, built[1]);
-            } else {
-                let built = compile(&context, &source, &[kernel.name])?;
-                matvec.insert(kernel.format, (built[0], kernel.align, kernel.rows));
+            // X_ALIGNED in common.cuh: the kernel for inputs anywhere, and
+            // the one for inputs on boundaries of four floats; and each for
+            // the rows to a warp it is built for.
+            let rows_macro = kernel
+                .name
+                .trim_start_matches("matvec_")
+                .to_ascii_uppercase();
+            let source = |aligned: u8, rows: usize| {
+                format!(
+                    "#define X_ALIGNED {aligned}\n#define {rows_macro}_ROWS {rows}\n{}\n{}",
+                    kernel.prelude, kernel.source
+                )
+            };
+            let sizes = match kernel.sizes {
+                [] => &[(0, kernel.rows)][..],
+                sizes => sizes,
+            };
+            let mut built = Vec::new();
+            for &(from, rows) in sizes {
+                let any = if kernel.tiled && from == 0 {
+                    let source = format!("{}\n{MATMAT}", source(0, rows));
+                    let both = compile(&context, &source, &[kernel.name, "matmat"])?;
+                    matmat.insert(kernel.format, both[1]);
+                    both[0]
+                } else {
+                    compile(&context, &source(0, rows), &[kernel.name])?[0]
+                };
+                let aligned = compile(&context, &source(1, rows), &[kernel.name])?[0];
+                built.push(Built {
+                    from,
+                    rows,
+                    any,
+                    aligned,
+                });
             }
+            matvec.insert(kernel.format, (kernel.align, built));
         }
         let mut other = HashMap::new();
         for &(source, function) in OTHER {
@@ -982,7 +1035,7 @@ impl Batch<'_> {
         };
         let (matrix, at) = weights;
         let gpu = self.gpu;
-        let Some(&(kernel, align, per_warp)) = gpu.matvec.get(&format) else {
+        let Some((align, built)) = gpu.matvec.get(&format) else {
             return Err(EngineError::NotImplemented(
                 "a CUDA kernel for this weight format",
             ));
@@ -1044,6 +1097,7 @@ impl Batch<'_> {
         {
             return Err(failed(what, "a buffer is too short for this product"));
         }
+        let align = *align;
         if !(matrix.at() as usize + at).is_multiple_of(align) {
             return Err(failed(
                 what,
@@ -1071,6 +1125,22 @@ impl Batch<'_> {
         let float = size_of::<f32>() as u64;
         let mut w = matrix.at() + at as u64;
         let mut x_at = x.0.at() + x.1 as u64 * float;
+        // Every input on a boundary of four floats, wherever the job table
+        // sends a row.
+        let sized = built
+            .iter()
+            .rev()
+            .find(|built| rows >= built.from)
+            .unwrap_or(&built[0]);
+        let per_warp = sized.rows;
+        let kernel = if x_at.is_multiple_of(4 * float)
+            && x_stride.is_multiple_of(4)
+            && shape.x_step.is_multiple_of(4)
+        {
+            sized.aligned
+        } else {
+            sized.any
+        };
         let mut y_at = y.0.at() + y.1 as u64 * float;
         let mut ids_at = ids.at();
         let mut scales_at = scales.0.at() + scales.1 as u64 * float;

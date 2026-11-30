@@ -25,7 +25,8 @@ static __device__ __forceinline__ uint bytes_at(const uchar *qs) {
 #define MXFP4_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_mxfp4(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 8) matvec_mxfp4(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(MXFP4_ROWS)
     const uint blocks = p.cols / 32;
     const uint row_bytes = blocks * 17;
@@ -43,8 +44,8 @@ extern "C" __global__ void matvec_mxfp4(MATVEC_ARGS) {
         }
         for (uint b = lane / 4; b < blocks; b += 8) {
             const float *xb = x + 32 * b + 4 * k;
-            const float4 lo = x4(xb);
-            const float4 hi = x4(xb + 16);
+            const float4 lo = X4(xb);
+            const float4 hi = X4(xb + 16);
             #pragma unroll
             for (int i = 0; i < MXFP4_ROWS; i++) {
                 const uchar *block = r[i] + b * 17;

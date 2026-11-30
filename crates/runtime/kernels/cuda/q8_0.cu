@@ -21,7 +21,14 @@ static __device__ __forceinline__ void codes8(const uchar *q, uint &lo, uint &hi
 
 // A lane takes a quarter of a block at a time, eight codes and eight
 // inputs, in each of the warp's rows; the inputs are read once for all.
-extern "C" __global__ void matvec_q8_0(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh. One row to a warp
+// is fastest left to the compiler.
+#if Q8_0_ROWS > 1
+#define Q8_0_BOUNDS __launch_bounds__(WARPS * LANES, 8)
+#else
+#define Q8_0_BOUNDS
+#endif
+extern "C" __global__ void Q8_0_BOUNDS matvec_q8_0(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(Q8_0_ROWS)
     const uint units = p.cols / 8;
     const uint row_bytes = (p.cols / 32) * 34;
@@ -38,7 +45,7 @@ extern "C" __global__ void matvec_q8_0(MATVEC_ARGS) {
         }
         for (uint u = lane; u < units; u += LANES) {
             float4 x0, x1;
-            x8(x + 8 * u, x0, x1);
+            X8(x + 8 * u, x0, x1);
             #pragma unroll
             for (int i = 0; i < Q8_0_ROWS; i++) {
                 const uchar *q = r[i] + (u / 4) * 34;

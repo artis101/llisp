@@ -39,8 +39,8 @@ extern "C" __global__ void matvec_iq3_xxs(MATVEC_ARGS) {
         for (uint b = lane / 16; b < blocks; b += 2) {
             const float *xb = x + 256 * b + 32 * s + 16 * side;
             float4 x0, x1, x2, x3;
-            x8(xb, x0, x1);
-            x8(xb + 8, x2, x3);
+            X8(xb, x0, x1);
+            X8(xb + 8, x2, x3);
             #pragma unroll
             for (int i = 0; i < IQ3_XXS_ROWS; i++) {
                 const uchar *block = r[i] + b * 98;

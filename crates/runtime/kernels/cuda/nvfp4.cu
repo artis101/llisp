@@ -21,7 +21,8 @@ static __device__ __forceinline__ float ue4m3_half(uint b) {
 #define NVFP4_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_nvfp4(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 9) matvec_nvfp4(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(NVFP4_ROWS)
     const uint blocks = p.cols / 64;
     const uint row_bytes = blocks * 36;
@@ -40,8 +41,8 @@ extern "C" __global__ void matvec_nvfp4(MATVEC_ARGS) {
         }
         for (uint b = lane / 8; b < blocks; b += 4) {
             const float *xb = x + 64 * b + 16 * run + 4 * (k % 2);
-            const float4 lo = x4(xb);
-            const float4 hi = x4(xb + 8);
+            const float4 lo = X4(xb);
+            const float4 hi = X4(xb + 8);
             #pragma unroll
             for (int i = 0; i < NVFP4_ROWS; i++) {
                 const uchar *block = r[i] + b * 36;

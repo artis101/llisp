@@ -19,7 +19,8 @@
 #define IQ2_XXS_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_iq2_xxs(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 7) matvec_iq2_xxs(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(IQ2_XXS_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 66;
@@ -39,8 +40,8 @@ extern "C" __global__ void matvec_iq2_xxs(MATVEC_ARGS) {
         for (uint b = lane / 16; b < blocks; b += 2) {
             const float *xb = x + 256 * b + 32 * s + 16 * side;
             float4 x0, x1, x2, x3;
-            x8(xb, x0, x1);
-            x8(xb + 8, x2, x3);
+            X8(xb, x0, x1);
+            X8(xb + 8, x2, x3);
             #pragma unroll
             for (int i = 0; i < IQ2_XXS_ROWS; i++) {
                 const uchar *block = r[i] + b * 66;
@@ -52,14 +53,14 @@ extern "C" __global__ void matvec_iq2_xxs(MATVEC_ARGS) {
                 const uint shift = 14 * side;
                 const uint s0 = iq2_signs((aux >> shift) & 127u);
                 const uint s1 = iq2_signs((aux >> (shift + 7)) & 127u);
-                const float part = dot(x0, signed4(g0.x, s0)) + dot(x1, signed4(g0.y, s0 >> 4))
-                                 + dot(x2, signed4(g1.x, s1)) + dot(x3, signed4(g1.y, s1 >> 4));
+                const float part = dot(x0, tiny4(g0.x, sign_bytes(s0))) + dot(x1, tiny4(g0.y, sign_bytes(s0 >> 4)))
+                                 + dot(x2, tiny4(g1.x, sign_bytes(s1))) + dot(x3, tiny4(g1.y, sign_bytes(s1 >> 4)));
                 sum[i] += half_even(block) * (0.5f + (float)(aux >> 28)) * part;
             }
         }
         #pragma unroll
         for (int i = 0; i < IQ2_XXS_ROWS; i++) {
-            sum[i] *= 0.25f;
+            sum[i] *= 0.25f * TINY_UNSCALE;
         }
         write_rows<IQ2_XXS_ROWS>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END

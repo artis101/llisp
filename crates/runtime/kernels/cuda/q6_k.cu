@@ -32,7 +32,8 @@ static __device__ __forceinline__ float4 codes6(uint low, uint top) {
 #define Q6_K_ROWS 4
 #endif
 
-extern "C" __global__ void matvec_q6_k(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh.
+extern "C" __global__ void __launch_bounds__(WARPS * LANES, 6) matvec_q6_k(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(Q6_K_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 210;

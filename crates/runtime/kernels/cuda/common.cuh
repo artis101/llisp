@@ -36,6 +36,11 @@ typedef unsigned long long ulong;
 // mostly waiting for memory: one warp to a block left two thirds of the
 // device idle.
 #define WARPS 4
+// A kernel may say how many of its blocks a multiprocessor should hold at
+// once, with __launch_bounds__(WARPS * LANES, n): that bounds the registers
+// the compiler gives a thread, and so how far ahead it can read, and how
+// many warps hide each other's waits. Each n is the one measured fastest
+// on the Orin; it changes only the speed.
 
 struct MatvecParams {
     uint rows;
@@ -92,12 +97,24 @@ struct MatvecParams {
 
 #define MATVEC_END }
 
+// A matvec kernel reads its inputs with X4 and X8, four and eight floats
+// from a multiple of four after `x`. Its source is compiled twice, after
+// `#define X_ALIGNED 1` and after `#define X_ALIGNED 0`, and the host runs
+// the first where every input starts on a boundary of four floats, as the
+// graph puts them. There a read is one wide read with no test: testing
+// the boundary at every read cost a row as much as a tenth of its time,
+// in the test and in the narrow reads it guards.
+#define X4(at) (X_ALIGNED ? *(const float4 *)(at) : x4(at))
+#define X8(at, lo, hi) ((lo) = X4(at), (hi) = X4((at) + 4))
+
 // The same for kernels that take R rows to a warp, so that the inputs a
 // lane reads are read once for all R: `ceil(rows / R) * jobs` warps, warp
 // u being rows R (u % groups) on of job u / groups. A lane's sums are added
 // up in the order the one-row kernel adds them, so the bits are the same.
-// Each kernel's R is the default of its <FORMAT>_ROWS macro, and its entry
-// in the cuda.rs MATVEC table, which sizes the grid, must say the same.
+// Each kernel's R is its <FORMAT>_ROWS macro, which cuda.rs defines from
+// the kernel's entry in its MATVEC table, the entry that sizes the grid; a
+// format may be built with more than one R, for matrices of different
+// sizes.
 #define MATVEC_JOB_ROWS(R) \
     const uint lane = threadIdx.x % LANES; \
     const uint unit = blockIdx.x * WARPS + threadIdx.x / LANES; \
@@ -157,6 +174,31 @@ static __device__ __forceinline__ void write_rows(float *y, float scale, uint ro
         const float total = warp_sum(sum[i]);
         if (lane == 0 && row0 + i < rows) {
             y[row0 + i] = total * scale;
+        }
+    }
+}
+
+// The sum of a value over each half of the warp, lanes 0 to 15 and lanes
+// 16 to 31 apart, the same in every lane of the half.
+static __device__ __forceinline__ float half_warp_sum(float value) {
+    for (int offset = 8; offset > 0; offset >>= 1) {
+        value += __shfl_xor_sync(0xffffffffu, value, offset);
+    }
+    return value;
+}
+
+// Writes the sums of a warp whose halves take H rows each: lanes 0 to 15
+// rows row0 to row0 + H - 1, lanes 16 to 31 the H after them; sum[i] is
+// the lane's part of its half's row i. Those that are rows.
+template <int H>
+static __device__ __forceinline__ void write_half_rows(float *y, float scale, uint row0, uint rows,
+                                                       const float *sum, uint lane) {
+    const uint first = row0 + (lane / 16) * H;
+    #pragma unroll
+    for (int i = 0; i < H; i++) {
+        const float total = half_warp_sum(sum[i]);
+        if (lane % 16 == 0 && first + i < rows) {
+            y[first + i] = total * scale;
         }
     }
 }
@@ -286,6 +328,31 @@ static __device__ __forceinline__ float4 signed4(uint magnitudes, uint bits) {
     const uint ones = byte_ones(bits);
     return sbytes4((magnitudes ^ (ones * 255u)) + ones);
 }
+
+// 0x80 in byte j for each bit j set of the low four of `bits`: four
+// shifted copies of the bits, none overlapping another, each with its bit
+// j at the top of byte j.
+static __device__ __forceinline__ uint sign_bytes(uint bits) {
+    return ((bits & 15u) * 0x10204080u) & 0x80808080u;
+}
+
+// Four magnitudes, bytes, as floats times 2^-24, byte j negated where byte
+// j of `signs` is 0x80. A magnitude byte with a sign byte above it is an
+// IEEE half with no exponent bits, a subnormal, which is its low ten bits
+// times 2^-24 exactly, of either sign: two byte permutes make the four,
+// and a half becomes a float in one step, where a byte takes a negation
+// and a conversion each. The 2^24 is put back once per row; a power of
+// two moves every product and sum by the same amount, so the bits are
+// those of the unscaled sums (short of products below 2^-126, which would
+// take inputs below 2^-105).
+static __device__ __forceinline__ float4 tiny4(uint magnitudes, uint signs) {
+    const uint lo = __byte_perm(magnitudes, signs, 0x5140);
+    const uint hi = __byte_perm(magnitudes, signs, 0x7362);
+    return make_float4(half_bits(lo & 0xffffu), half_bits(lo >> 16),
+                       half_bits(hi & 0xffffu), half_bits(hi >> 16));
+}
+
+#define TINY_UNSCALE 16777216.0f
 
 // The full eight sign bits of an IQ2 sign index: the seven stored ones and
 // their parity on top (ggml's ksigns_iq2xs, without the table).

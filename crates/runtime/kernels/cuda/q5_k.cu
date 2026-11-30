@@ -50,10 +50,10 @@ extern "C" __global__ void matvec_q5_k(MATVEC_ARGS) {
         for (uint b = lane / 8; b < blocks; b += 4) {
             const float *xb = x + 256 * b + 64 * h + at;
             float4 a0, a1, b0, b1, c0, c1, d0, d1;
-            x8(xb, a0, a1);
-            x8(xb + 32, b0, b1);
-            x8(xb + 128, c0, c1);
-            x8(xb + 160, d0, d1);
+            X8(xb, a0, a1);
+            X8(xb + 32, b0, b1);
+            X8(xb + 128, c0, c1);
+            X8(xb + 160, d0, d1);
             const float4 one = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
             const float ya = dot(a0 + a1, one), yb = dot(b0 + b1, one);
             const float yc = dot(c0 + c1, one), yd = dot(d0 + d1, one);

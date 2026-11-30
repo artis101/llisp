@@ -6,14 +6,16 @@
 // scale_min_k4 in quant/kquant.rs). A weight is d * scale * code -
 // dmin * min.
 //
-// All 32 lanes share a block, one block per step, so a row of 9 or 12
-// blocks keeps every lane busy to the end. Lane k takes run k / 8 and,
-// from 4 (k % 8) into it, one 32-bit word of codes: four weights of
-// sub-block 2 (k / 8) from the low nibbles, four of the next from the high
-// ones. Each sub-block's sum is scaled once, and its min times the sum of
-// its inputs subtracted once, and the scales and mins are unpacked in
-// 16-bit pairs, as in ggml's kernel_mul_mv_q4_K_f32 (ggml-metal,
-// mul_mv.metal, MIT). Reads the weights in 32-bit words.
+// Each half of a warp takes half of its rows, and its sixteen lanes share
+// a block, one block per step, so a row of 9 or 12 blocks keeps every lane
+// busy to the end. Lane k of a half takes run k / 4 and, from 8 (k % 4)
+// into it, one 64-bit word of codes: eight weights of sub-block 2 (k / 4)
+// from the low nibbles, eight of the next from the high ones. Sixteen
+// weights to a lane read the block's scales half as often as eight did.
+// Each sub-block's sum is scaled once, and its min times the sum of its
+// inputs subtracted once, and the scales and mins are unpacked in 16-bit
+// pairs, as in ggml's kernel_mul_mv_q4_K_f32 (ggml-metal, mul_mv.metal,
+// MIT). Reads the weights in 64-bit words.
 //
 // decode16's sixteen weights are those ggml's dequantize_q4_K (ggml-metal,
 // dequantize.h, MIT) gives for one `il`, multiplied as q4_k_block in
@@ -26,38 +28,44 @@ static __device__ __forceinline__ float4 nibbles(uint q) {
 #ifndef Q4_K_ROWS
 #define Q4_K_ROWS 4
 #endif
+#define Q4_K_HALF (Q4_K_ROWS / 2)
 
-extern "C" __global__ void matvec_q4_k(MATVEC_ARGS) {
+// Blocks to a multiprocessor: see WARPS in common.cuh. The output head's
+// eight rows to a warp are fastest left to the compiler.
+#if Q4_K_ROWS <= 4
+#define Q4_K_BOUNDS __launch_bounds__(WARPS * LANES, 8)
+#else
+#define Q4_K_BOUNDS
+#endif
+extern "C" __global__ void Q4_K_BOUNDS matvec_q4_k(MATVEC_ARGS) {
     MATVEC_JOB_ROWS(Q4_K_ROWS)
     const uint blocks = p.cols / 256;
     const uint row_bytes = blocks * 144;
-    const uint run = lane / 8;
-    const uint at = 4 * (lane % 8);
-    // Runs 0 and 1 have their sub-blocks' scales and mins in the low six
-    // bits of bytes 2 run, 2 run + 1 and 4 + 2 run, 5 + 2 run; runs 2 and 3
-    // have the low four bits of each in bytes 8 + 2 (run - 2) and on, and
-    // the top two on top of the first four bytes.
+    const uint m = lane % 16;
+    const uint run = m / 4;
+    const uint at = 8 * (m % 4);
     const uint pair = 2 * (run % 2);
     const bool packed = run >= 2;
-    const uchar *r[Q4_K_ROWS];
+    const uchar *r[Q4_K_HALF];
     #pragma unroll
-    for (int i = 0; i < Q4_K_ROWS; i++) {
-        r[i] = ROW_AT(i, row_bytes);
+    for (int i = 0; i < Q4_K_HALF; i++) {
+        r[i] = ROW_AT((lane / 16) * Q4_K_HALF + i, row_bytes);
     }
     MATVEC_EACH
-        float sum[Q4_K_ROWS];
+        float sum[Q4_K_HALF];
         #pragma unroll
-        for (int i = 0; i < Q4_K_ROWS; i++) {
+        for (int i = 0; i < Q4_K_HALF; i++) {
             sum[i] = 0.0f;
         }
         for (uint b = 0; b < blocks; b++) {
             const float *xb = x + 256 * b + 64 * run + at;
-            const float4 a0 = x4(xb);
-            const float4 b0 = x4(xb + 32);
+            float4 a0, a1, b0, b1;
+            X8(xb, a0, a1);
+            X8(xb + 32, b0, b1);
             const float4 one = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-            const float ya = dot(a0, one), yb = dot(b0, one);
+            const float ya = dot(a0, one) + dot(a1, one), yb = dot(b0, one) + dot(b1, one);
             #pragma unroll
-            for (int i = 0; i < Q4_K_ROWS; i++) {
+            for (int i = 0; i < Q4_K_HALF; i++) {
                 const uchar *block = r[i] + b * 144;
                 const uint *words = (const uint *)block;
                 const float2 dm = half_pair(words[0]);
@@ -65,16 +73,15 @@ extern "C" __global__ void matvec_q4_k(MATVEC_ARGS) {
                 const uint mid = u16_at(block + 8 + pair);
                 const uint hi = u16_at(block + 12 + pair);
                 const uint s = packed ? (hi & 0x0f0fu) | ((lo & 0xc0c0u) >> 2) : lo & 0x3f3fu;
-                const uint m = packed ? ((hi >> 4) & 0x0f0fu) | ((mid & 0xc0c0u) >> 2) : mid & 0x3f3fu;
-                const uint *q = words + (16 + 32 * run + at) / 4;
-                const uint u0 = q[0];
-                const float sa = dot(a0, nibbles(u0));
-                const float sb = dot(b0, nibbles(u0 >> 4));
+                const uint mn = packed ? ((hi >> 4) & 0x0f0fu) | ((mid & 0xc0c0u) >> 2) : mid & 0x3f3fu;
+                const uint2 q = *(const uint2 *)(block + 16 + 32 * run + at);
+                const float sa = dot(a0, nibbles(q.x)) + dot(a1, nibbles(q.y));
+                const float sb = dot(b0, nibbles(q.x >> 4)) + dot(b1, nibbles(q.y >> 4));
                 sum[i] += dm.x * (sa * (float)(s & 63u) + sb * (float)(s >> 8))
-                        - dm.y * (ya * (float)(m & 63u) + yb * (float)(m >> 8));
+                        - dm.y * (ya * (float)(mn & 63u) + yb * (float)(mn >> 8));
             }
         }
-        write_rows<Q4_K_ROWS>(y, row_scale, row0, p.rows, sum, lane);
+        write_half_rows<Q4_K_HALF>(y, row_scale, row0, p.rows, sum, lane);
     MATVEC_END
 }
 
