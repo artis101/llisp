@@ -50,9 +50,12 @@ pub struct Answer {
     pub outcome: Outcome,
     pub text: Option<String>,
     /// When the model took the message apart, what each thread came to.
-    /// `text` then holds them all, one after another.
+    /// `text` then holds the summary, or else them all, one after another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadAnswer>,
+    /// The threads' answers brought together in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// One thread of a message the model took apart.

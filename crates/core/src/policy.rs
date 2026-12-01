@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{CapId, Effect, Priority};
@@ -28,12 +30,15 @@ impl Default for Limits {
 }
 
 /// What one run has used so far, counted against its policy's limits.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
     pub turns: u32,
     pub tool_calls: u32,
     pub images: u32,
     pub seconds: u64,
+    /// Calls that succeeded, by capability name, for the policy's
+    /// `max_calls`.
+    pub calls: BTreeMap<String, u32>,
 }
 
 impl Usage {
@@ -75,6 +80,10 @@ pub struct Policy {
     /// Stop rule: the run ends when this capability succeeds.
     #[serde(default)]
     pub stop_after: Option<CapId>,
+    /// How many times a run may call a capability, by name, such as one
+    /// closer look per question. Only calls that succeed count.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_calls: BTreeMap<String, u32>,
 }
 
 impl Policy {

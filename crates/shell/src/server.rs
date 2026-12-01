@@ -416,7 +416,11 @@ impl Server {
         if !plain {
             return Response::error(400, "not a media id");
         }
-        match fs::read(self.state_dir.join("media").join(format!("{id}.jpg"))) {
+        // A view the model reads a grid on has a plain twin for people.
+        let media = self.state_dir.join("media");
+        let shown = fs::read(media.join(format!("{id}{}", llisp_caps::image::PLAIN)))
+            .or_else(|_| fs::read(media.join(format!("{id}.jpg"))));
+        match shown {
             Ok(body) => Response {
                 status: 200,
                 content_type: "image/jpeg",

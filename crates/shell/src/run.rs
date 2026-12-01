@@ -93,8 +93,8 @@ impl Shell {
 
         let mark = self.context.mark();
         let tokens_at_mark = self.context_tokens;
-        let (outcome, answer, threads) = match self.run(&run, &message, &policy) {
-            Ok(ended) => ended,
+        let ending = match self.run(&run, &message, &policy) {
+            Ok(ending) => ending,
             Err(error) => {
                 // The page starts over with the next attempt.
                 self.ingress.emit(
@@ -118,18 +118,20 @@ impl Shell {
                 return Err(error);
             }
         };
-        match policy.priority {
-            // A question's turns stay as the open conversation, so a
-            // follow-up finds them already in the cache. Only an answered
-            // one: a question with no reply would run into the next.
-            Priority::Question if answer.is_some() => self.context.keep_as_conversation(now()),
-            // Anything else is cut off where it started.
-            _ => {
-                self.context.truncate(mark);
-                self.context_tokens = tokens_at_mark;
-            }
-        }
-        self.finish(message.id, run, outcome, answer, threads)?;
+        // Every message is a conversation of its own: its turns are cut off
+        // when it ends, back to the prefix, which stays warm. A follow-up
+        // question starts fresh, with the whole context to think, look and
+        // answer in; what should be remembered goes in the notes.
+        self.context.end_conversation();
+        self.context_tokens = tokens_at_mark;
+        self.finish(
+            message.id,
+            run,
+            ending.outcome,
+            ending.answer,
+            ending.threads,
+            ending.summary,
+        )?;
         let (tokens, segments) = (self.context_tokens, self.context.segments().len());
         self.ingress.update_vitals(|vitals| {
             vitals.messages_handled += 1;
@@ -151,6 +153,7 @@ impl Shell {
         outcome: Outcome,
         text: Option<String>,
         threads: Vec<ThreadAnswer>,
+        summary: Option<String>,
     ) -> Result<(), Error> {
         let event = json!({ "kind": "done", "outcome": outcome, "text": text });
         let outcome_finished = outcome == Outcome::Finished;
@@ -161,6 +164,7 @@ impl Shell {
                 outcome,
                 text,
                 threads,
+                summary,
             },
         )?;
         let payload = self.ingress.queue().payload_of(id);
@@ -198,7 +202,7 @@ impl Shell {
             self.ingress.queue().pause(id)?;
             return Err(error.into());
         }
-        self.finish(id, run, outcome, None, Vec::new())?;
+        self.finish(id, run, outcome, None, Vec::new(), None)?;
         Ok(Some(id))
     }
 
@@ -216,7 +220,7 @@ impl Shell {
         run: &str,
         message: &Message,
         policy: &Policy,
-    ) -> Result<(Outcome, Option<String>, Vec<ThreadAnswer>), Error> {
+    ) -> Result<Ending, Error> {
         // The message joins the context behind a header naming what it may
         // call. The header narrows the capability set; the prefix is the
         // same for every policy and stays warm.
@@ -283,7 +287,7 @@ impl Shell {
         )?;
         match ending.failed {
             Some(error) => Err(error.into()),
-            None => Ok((ending.outcome, ending.answer, ending.threads)),
+            None => Ok(ending),
         }
     }
 
@@ -298,9 +302,7 @@ impl Shell {
         loop {
             state.usage.seconds = state.started.elapsed().as_secs();
             if let Some(limit) = state.usage.reached(&state.policy.limits) {
-                return Ok(Ending::new(Outcome::HitLimit {
-                    limit: limit.to_string(),
-                }));
+                return self.last_word(state, thread, limit.to_string());
             }
 
             let turn_started = Instant::now();
@@ -337,9 +339,7 @@ impl Shell {
                 // while the model was still reasoning. That is a limit, not
                 // an answer.
                 Output::Text(text) if text.trim().is_empty() => {
-                    return Ok(Ending::new(Outcome::HitLimit {
-                        limit: "tokens".to_string(),
-                    }));
+                    return self.last_word(state, thread, "tokens".to_string());
                 }
                 Output::Text(text) => {
                     self.context.push(Segment::new(Role::Model, text.clone()));
@@ -381,6 +381,89 @@ impl Shell {
             // on the model saying so.
             if goal {
                 return Ok(Ending::new(Outcome::Finished));
+            }
+        }
+    }
+
+    /// A run that reaches a limit before it answers ends without an
+    /// answer, unless someone is waiting for one. Then the model gets one
+    /// more turn, with no calls allowed, to answer from what it has. A
+    /// background message has no one waiting, and ends at its limit.
+    fn last_word(
+        &mut self,
+        state: &mut RunState,
+        thread: u32,
+        limit: String,
+    ) -> Result<Ending, Error> {
+        let ending = Ending::new(Outcome::HitLimit { limit });
+        if state.policy.priority != Priority::Question {
+            return Ok(ending);
+        }
+        let answer = self.answer_now(
+            state,
+            thread,
+            "Nothing more may be called for this message. Answer the owner now, \
+             in plain text, from what you have seen and been told.",
+        )?;
+        Ok(match answer {
+            Some(text) => Ending {
+                answer: Some(text),
+                ..Ending::new(Outcome::Finished)
+            },
+            None => ending,
+        })
+    }
+
+    /// One turn with no calls allowed, after an instruction: the model
+    /// answers in plain text from what is already in the context. Nothing
+    /// of it stays when it gives no answer.
+    fn answer_now(
+        &mut self,
+        state: &mut RunState,
+        thread: u32,
+        instruction: &str,
+    ) -> Result<Option<String>, Error> {
+        let mark = self.context.mark();
+        self.context
+            .push(Segment::new(Role::Header, instruction.to_string()));
+        let calls_allowed = state.grammar.take();
+        state.grammar = calls_allowed
+            .as_ref()
+            .map(|_| Grammar::for_capabilities(&[]));
+        let turn_started = Instant::now();
+        let turn = self.turn(state, thread);
+        state.grammar = calls_allowed;
+        let Ok(turn) = turn else {
+            self.context.truncate(mark);
+            return Ok(None);
+        };
+        state.usage.turns += 1;
+        state.turns += 1;
+        self.audit.append(
+            &state.id,
+            Event::Turn {
+                turn: state.turns,
+                tokens_in: turn.tokens_in,
+                tokens_out: turn.tokens_out,
+                tokens_cached: turn.tokens_cached,
+                ms: turn_started.elapsed().as_millis() as u64,
+                call: None,
+                more_calls: Vec::new(),
+                thread,
+            },
+        )?;
+        match turn.output {
+            Output::Text(text) if !text.trim().is_empty() => {
+                self.context.push(Segment::new(Role::Model, text.clone()));
+                self.ingress.emit(
+                    state.message,
+                    json!({ "kind": "answer", "thread": thread, "text": text }),
+                );
+                Ok(Some(text))
+            }
+            _ => {
+                self.context.truncate(mark);
+                Ok(None)
             }
         }
     }
@@ -480,8 +563,24 @@ impl Shell {
             });
         }
         self.context.push(Segment::new(Role::Model, text.clone()));
+        // Several answers are brought together in one, for the owner to
+        // read first; each thread's own answer stays as it was.
+        let summary = if threads.len() > 1 {
+            self.ingress
+                .emit(state.message, json!({ "kind": "summary" }));
+            self.answer_now(
+                state,
+                0,
+                "Each thread answered for its own part, above. Now answer the owner's \
+                 message as a whole, in two or three sentences: bring the threads' answers \
+                 together and say what matters most, without repeating each one.",
+            )?
+        } else {
+            None
+        };
         Ok(Ending {
-            answer: Some(text),
+            answer: Some(summary.clone().unwrap_or(text)),
+            summary,
             threads,
             ..Ending::new(Outcome::Finished)
         })
@@ -595,7 +694,7 @@ impl Shell {
         let (status, text, media, succeeded) = match refusal {
             Some(why) => (Status::Refused, why, Vec::new(), None),
             None => match self.host.call(&state.policy, &mut state.usage, call) {
-                Ok((id, result)) => (Status::Ok, result.value.to_string(), result.media, Some(id)),
+                Ok((id, result)) => (Status::Ok, readable(&result), result.media, Some(id)),
                 Err(error) => {
                     let status = match &error {
                         CallError::Refused(_) => Status::Refused,
@@ -694,6 +793,8 @@ struct Ending {
     /// The engine failed: the run did not end, and is tried again.
     failed: Option<EngineError>,
     threads: Vec<ThreadAnswer>,
+    /// Several threads' answers, brought together in one.
+    summary: Option<String>,
 }
 
 impl Ending {
@@ -703,6 +804,7 @@ impl Ending {
             answer: None,
             failed: None,
             threads: Vec::new(),
+            summary: None,
         }
     }
 }
@@ -864,4 +966,26 @@ fn preview(text: &str) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
     }
+}
+
+/// A result as the model reads it. A result that brings pictures names
+/// them, so the model can refer to a picture it has seen, such as to look
+/// closer at it.
+fn readable(result: &llisp_caps::CapResult) -> String {
+    let mut value = result.value.clone();
+    if let (Some(fields), Some(first)) = (value.as_object_mut(), result.media.first()) {
+        if result.media.len() == 1 {
+            fields
+                .entry("image")
+                .or_insert_with(|| first.id.clone().into());
+        } else if !fields.contains_key("images") {
+            let ids: Vec<serde_json::Value> = result
+                .media
+                .iter()
+                .map(|handle| handle.id.clone().into())
+                .collect();
+            fields.insert("images".to_string(), ids.into());
+        }
+    }
+    value.to_string()
 }

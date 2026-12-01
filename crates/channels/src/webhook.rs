@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 
 use llisp_caps::{MediaStore, State};
-use llisp_core::{MediaHandle, MediaKind};
+use llisp_core::MediaHandle;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -466,8 +466,8 @@ impl Posted {
         let Some(store) = &self.store else {
             return Ok(Err("no media store".to_string()));
         };
-        store
-            .put(&bytes, MediaKind::Image)
+        llisp_caps::image::Images::new(store.clone())
+            .take(&bytes)
             .map(Ok)
             .map_err(|error| ChannelError::State(error.to_string()))
     }

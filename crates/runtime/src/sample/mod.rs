@@ -767,30 +767,82 @@ mod tests {
         "web.search",
     ];
 
+    /// The answer-only grammar is recorded as llisp writes it today. The
+    /// recordings with calls were made when a call's arguments were any
+    /// object; they still test the sampler against the reference, and
+    /// `arguments_are_held_to_the_schema` tests the grammars written now.
     #[test]
     fn the_recorded_cases_use_the_grammars_llisp_generates() {
         let (_, cases) =
             parse_cases(&std::fs::read_to_string(fixtures().join("cases.txt")).unwrap());
         let mut seen = [0; 3];
         for case in &cases {
-            let (which, names): (usize, &[&str]) = if case.name.starts_with("llisp0-") {
-                (0, &[])
+            let which = if case.name.starts_with("llisp0-") {
+                assert_eq!(
+                    String::from_utf8_lossy(&case.gbnf),
+                    llisp_grammar(&[]),
+                    "{}",
+                    case.name
+                );
+                0
             } else if case.name.starts_with("llisp1-") {
-                (1, &FIVE[..1])
+                1
             } else if case.name.starts_with("llisp5-") {
-                (2, &FIVE)
+                2
             } else {
                 continue;
             };
-            assert_eq!(
-                String::from_utf8_lossy(&case.gbnf),
-                llisp_grammar(names),
-                "{}",
-                case.name
-            );
             seen[which] += 1;
         }
         assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+        // Every call grammar llisp writes now is one the sampler takes.
+        for names in [&FIVE[..1], &FIVE[..]] {
+            Grammar::parse(&llisp_grammar(names)).unwrap();
+        }
+    }
+
+    /// A call under the grammar llisp writes from a schema: only the
+    /// shapes the schema allows can be written at all.
+    #[test]
+    fn arguments_are_held_to_the_schema() {
+        let spec = llisp_core::CapabilitySpec {
+            id: llisp_core::CapId::new("image.zoom", 1),
+            summary: String::new(),
+            args: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "image": { "type": "string" },
+                    "sectors": { "type": "string", "pattern": "^[A-F][1-6]( [A-F][1-6])?$" },
+                    "shape": { "type": "string", "enum": ["rect", "arrow"] },
+                    "label": { "type": "string" },
+                },
+                "required": ["image", "sectors", "shape"],
+            }),
+            result: Default::default(),
+            effects: Vec::new(),
+            cost: Default::default(),
+        };
+        let gbnf = llisp_engine::Grammar::for_capabilities(&[&spec]).gbnf;
+        let grammar = Arc::new(Grammar::parse(&gbnf).unwrap());
+        let takes = |text: &str| {
+            let mut state = gbnf::GrammarState::new(grammar.clone());
+            state.accept(text.as_bytes()).is_ok() && state.is_complete()
+        };
+        let call = |args: &str| format!(r#"{{"capability":"image.zoom","args":{args}}}"#);
+        assert!(takes(&call(r#"{"image": "ab12", "sectors": "B3", "shape": "rect"}"#)));
+        assert!(takes(&call(r#"{"image":"ab12","sectors":"A1 D4","shape":"arrow","label":"dog"}"#)));
+        for bad in [
+            r#"{"image": "ab12", "sectors": "A1 B1 C1", "shape": "rect"}"#,
+            r#"{"image": "ab12", "sectors": "G1", "shape": "rect"}"#,
+            r#"{"image": "ab12", "sectors": "a1", "shape": "rect"}"#,
+            r#"{"image": "ab12", "sectors": "B3", "shape": "star"}"#,
+            r#"{"image": "ab12", "sectors": "B3"}"#,
+            r#"{"image": "ab12", "sectors": "B3", "shape": "rect", "x": 1}"#,
+        ] {
+            assert!(!takes(&call(bad)), "{bad}");
+        }
+        // An answer is still an answer.
+        assert!(takes("The kitchen is empty."));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use llisp_caps::{CapError, CapResult, Capability, MediaStore};
-use llisp_core::{CapId, CapabilitySpec, CostHint, Effect, MediaKind};
+use llisp_core::{CapId, CapabilitySpec, CostHint, Effect};
 use llisp_media::{Media, Pin, Source};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,14 +91,11 @@ impl Channel for Cameras {
             self.settings.ffmpeg.clone(),
             self.settings.timeout_secs.map(Duration::from_secs),
         );
-        vec![
-            Box::new(CameraList::new(self.settings.cameras.clone())),
-            Box::new(CameraSnapshot::new(
-                self.settings.cameras.clone(),
-                media,
-                self.store.clone(),
-            )),
-        ]
+        vec![Box::new(CameraSnapshot::new(
+            self.settings.cameras.clone(),
+            media,
+            self.store.clone(),
+        ))]
     }
 }
 
@@ -160,42 +157,6 @@ impl Camera {
     }
 }
 
-/// `camera.list`: the camera names, and nothing else about them.
-pub struct CameraList {
-    spec: CapabilitySpec,
-    cameras: Vec<Camera>,
-}
-
-impl CameraList {
-    pub fn new(cameras: Vec<Camera>) -> Self {
-        CameraList {
-            spec: CapabilitySpec {
-                id: CapId::new("camera.list", 1),
-                summary: "List the cameras by name.".to_string(),
-                args: json!({ "type": "object", "properties": {} }),
-                result: json!({
-                    "type": "object",
-                    "properties": { "cameras": { "type": "array" } },
-                }),
-                effects: Vec::new(),
-                cost: CostHint::default(),
-            },
-            cameras,
-        }
-    }
-}
-
-impl Capability for CameraList {
-    fn spec(&self) -> &CapabilitySpec {
-        &self.spec
-    }
-
-    fn call(&mut self, _args: &Value) -> Result<CapResult, CapError> {
-        let names: Vec<&str> = self.cameras.iter().map(|c| c.name.as_str()).collect();
-        Ok(CapResult::value(json!({ "cameras": names })))
-    }
-}
-
 /// `camera.snapshot`: one frame from a camera, as a media handle.
 ///
 /// It declares everything it touches: a connection to each real camera's
@@ -216,13 +177,17 @@ impl CameraSnapshot {
         effects.dedup();
         effects.push(media.device());
         effects.push(MediaStore::effect());
+        let names: Vec<&str> = cameras.iter().map(|camera| camera.name.as_str()).collect();
         CameraSnapshot {
             spec: CapabilitySpec {
                 id: CapId::new("camera.snapshot", 1),
-                summary: "Take one frame from a camera.".to_string(),
+                summary: "Take one frame from a camera, as it is now.".to_string(),
+                // The cameras are configuration, not something to look up:
+                // their names are in the spec, so in the prompt, and the
+                // argument takes no other.
                 args: json!({
                     "type": "object",
-                    "properties": { "camera": { "type": "string" } },
+                    "properties": { "camera": { "type": "string", "enum": names } },
                     "required": ["camera"],
                 }),
                 result: json!({
@@ -235,7 +200,7 @@ impl CameraSnapshot {
                 effects,
                 cost: CostHint {
                     latency_ms: 800,
-                    image_tokens: 1024,
+                    image_tokens: 300,
                 },
             },
             cameras,
@@ -262,9 +227,8 @@ impl Capability for CameraSnapshot {
             .media
             .snapshot(&camera.source())
             .map_err(|error| CapError::Unavailable(format!("camera `{name}`: {error}")))?;
-        let handle = self
-            .store
-            .put(&jpeg, MediaKind::Image)
+        let handle = llisp_caps::image::Images::new(self.store.clone())
+            .take(&jpeg)
             .map_err(|error| CapError::Unavailable(format!("the media store: {error}")))?;
         Ok(CapResult {
             value: json!({
@@ -279,6 +243,7 @@ impl Capability for CameraSnapshot {
 #[cfg(test)]
 mod tests {
     use llisp_caps::State;
+    use llisp_core::MediaKind;
     use llisp_media::MediaError;
 
     use super::*;
@@ -336,19 +301,14 @@ mod tests {
             ca_file: None,
             verify_host: None,
         }];
-        let mut list = CameraList::new(cameras.clone());
         let media = llisp_media::for_this_platform(None, Some(Duration::from_secs(4)));
         let device = media.device();
         let mut snapshot = CameraSnapshot::new(cameras.clone(), media, store.clone());
 
-        let listed = list.call(&json!({})).unwrap().value.to_string();
-        let specs = format!(
-            "{}{}",
-            serde_json::to_string(list.spec()).unwrap(),
-            serde_json::to_string(snapshot.spec()).unwrap()
-        );
-        assert!(listed.contains("front-door"));
-        assert!(!listed.contains("SECRET") && !specs.contains("SECRET"));
+        // The camera's name is in the spec; its URL is not.
+        let specs = serde_json::to_string(snapshot.spec()).unwrap();
+        assert!(specs.contains("front-door"));
+        assert!(!specs.contains("SECRET"));
         assert_eq!(
             snapshot.spec().effects,
             [

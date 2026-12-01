@@ -35,9 +35,6 @@ pub const DEFAULT_PROGRAM: &str = "ffmpeg";
 /// How long one snapshot may take before its child is killed.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Frames wider than this are scaled down to it, keeping their shape.
-pub const MAX_WIDTH: u32 = 1280;
-
 /// The longest label a test pattern takes.
 pub const MAX_LABEL: usize = 24;
 
@@ -147,7 +144,9 @@ pub trait Media {
     /// The device this backend holds, as the effect a capability declares.
     fn device(&self) -> Effect;
 
-    /// One picture from the source, as a JPEG no wider than [`MAX_WIDTH`].
+    /// One picture from the source, as a JPEG at the source's own
+    /// resolution: the shell keeps it as the original and shows the model
+    /// a smaller view.
     fn snapshot(&mut self, source: &Source) -> Result<Vec<u8>, MediaError>;
 }
 
@@ -322,10 +321,6 @@ fn stream_args(input: &str, hwaccel: Option<&str>, pin: Option<&Pin>) -> Vec<Str
         }
     }
     args.extend(strings(&["-i", input]));
-    args.extend(strings(&[
-        "-vf",
-        &format!("scale='min({MAX_WIDTH},iw)':-2"),
-    ]));
     args.extend(strings(&ONE_JPEG));
     args
 }
@@ -467,14 +462,12 @@ mod tests {
             stream_args("rtsps://192.0.2.10:7441/x", Some("videotoolbox"), None).join(" "),
             "-nostdin -hide_banner -loglevel error -hwaccel videotoolbox \
              -rtsp_transport tcp -i rtsps://192.0.2.10:7441/x \
-             -vf scale='min(1280,iw)':-2 \
              -an -frames:v 1 -c:v mjpeg -q:v 3 -f image2pipe pipe:1"
         );
         // Not RTSP, no hardware: neither option is passed.
         assert_eq!(
             stream_args("http://192.0.2.10:80/x", None, None).join(" "),
             "-nostdin -hide_banner -loglevel error -i http://192.0.2.10:80/x \
-             -vf scale='min(1280,iw)':-2 \
              -an -frames:v 1 -c:v mjpeg -q:v 3 -f image2pipe pipe:1"
         );
         // 2026-11-28 20:14 UTC.
@@ -587,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_frame_is_scaled_down() {
+    fn a_frame_keeps_the_source_resolution() {
         let Some(mut media) = ffmpeg(DEFAULT_TIMEOUT) else {
             return;
         };
@@ -613,7 +606,7 @@ mod tests {
         // it fails or hangs, software decode still gives the picture.
         let jpeg = media.stream(path, None);
         let _ = std::fs::remove_file(&file);
-        assert_eq!(size(&jpeg.unwrap()), (1280, 720));
+        assert_eq!(size(&jpeg.unwrap()), (1920, 1080));
         eprintln!(
             "hardware decode: {}",
             match (media.hwaccel, media.hardware_failed) {

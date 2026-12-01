@@ -14,6 +14,7 @@ exclude = ["examples/", "tests/"]
 [dependencies]
 llisp-core.workspace = true
 llisp-engine.workspace = true
+llisp-pixels.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -39,6 +39,8 @@ pub enum Refusal {
     /// the same whether or not the capability exists.
     NotInPolicy(String),
     ToolCallLimit(u32),
+    /// The run has called this capability as often as its policy allows.
+    CapabilityLimit(String, u32),
     /// The run already holds as many images as its policy allows.
     ImageLimit(u32),
     /// A person has to confirm this effect first.
@@ -50,6 +52,14 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::NotInPolicy(name) => write!(f, "`{name}` is not available to this message"),
             Refusal::ToolCallLimit(limit) => write!(f, "this message is limited to {limit} calls"),
+            Refusal::CapabilityLimit(name, 1) => write!(
+                f,
+                "this message may call `{name}` once, and it has; answer from what you have"
+            ),
+            Refusal::CapabilityLimit(name, limit) => write!(
+                f,
+                "this message may call `{name}` {limit} times, and it has; answer from what you have"
+            ),
             Refusal::ImageLimit(limit) => write!(
                 f,
                 "this message is limited to {limit} images; answer with the ones you have"
@@ -157,6 +167,11 @@ impl Host {
         if usage.tool_calls >= policy.limits.tool_calls {
             return refuse(Refusal::ToolCallLimit(policy.limits.tool_calls));
         }
+        if let Some(&most) = policy.max_calls.get(&id.name)
+            && usage.calls.get(&id.name).copied().unwrap_or(0) >= most
+        {
+            return refuse(Refusal::CapabilityLimit(id.name.clone(), most));
+        }
         // A capability that returns images is refused once the run holds
         // its limit, before another frame is taken, so the model can still
         // answer with what it has.
@@ -170,8 +185,24 @@ impl Host {
         }
         schema::check(&spec.args, &call.args)
             .map_err(|why| CallError::Capability(CapError::Invalid(why)))?;
-        let result = capability.call(&call.args).map_err(CallError::Capability)?;
+        let mut result = capability.call(&call.args).map_err(CallError::Capability)?;
         usage.images += result.media.len() as u32;
+        let made = usage.calls.entry(id.name.clone()).or_default();
+        *made += 1;
+        // The last call allowed says so in its result, so the model knows
+        // at once to work with what it has rather than learn it by trying.
+        if policy.max_calls.get(&id.name) == Some(made)
+            && let Some(fields) = result.value.as_object_mut()
+        {
+            fields.insert(
+                "last".to_string(),
+                format!(
+                    "this was the last `{}` this message may call: answer from what you have",
+                    id.name
+                )
+                .into(),
+            );
+        }
         Ok((id.clone(), result))
     }
 }
@@ -234,6 +265,7 @@ mod tests {
             engines: Vec::new(),
             needs_images: false,
             stop_after: None,
+            max_calls: Default::default(),
         }
     }
 
@@ -346,5 +378,29 @@ mod tests {
                 name: "shell.exec".to_string()
             })
         );
+    }
+
+    #[test]
+    fn a_capability_is_refused_once_it_has_been_called_as_often_as_allowed() {
+        let mut host = host();
+        let mut policy = policy(&["notes.append"]);
+        policy.max_calls.insert("notes.append".to_string(), 1);
+        let mut usage = Usage::default();
+        let args = json!({ "text": "one" });
+        let (_, result) = host
+            .call(&policy, &mut usage, &call("notes.append", args.clone()))
+            .unwrap();
+        // It says at once that it was the last.
+        assert!(
+            result.value["last"]
+                .as_str()
+                .is_some_and(|last| last.contains("last `notes.append`")),
+            "{}",
+            result.value
+        );
+        assert!(matches!(
+            host.call(&policy, &mut usage, &call("notes.append", args)),
+            Err(CallError::Refused(Refusal::CapabilityLimit(name, 1))) if name == "notes.append"
+        ));
     }
 }

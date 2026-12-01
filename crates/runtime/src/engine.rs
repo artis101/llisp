@@ -116,6 +116,8 @@ pub struct Generation {
 /// Where a turn's tokens came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GenerationStats {
+    /// The turn was stopped because it was repeating itself.
+    pub looped: bool,
     /// Tokens generated.
     pub tokens: usize,
     /// Of those, the ones chosen under the grammar.
@@ -822,6 +824,10 @@ impl Engine for EdgeRuntime {
                     if !goes_on {
                         break;
                     }
+                    if looping(&generated) {
+                        stats.looped = true;
+                        break;
+                    }
                     pending.push(id);
                 }
                 if !pending.is_empty() {
@@ -876,6 +882,10 @@ impl Engine for EdgeRuntime {
                     if !goes_on {
                         break;
                     }
+                    if looping(&generated) {
+                        stats.looped = true;
+                        break;
+                    }
                     // The position evaluated next is the one whose scores
                     // the next token is chosen from: its time goes with
                     // that token, as it does on the fast path.
@@ -897,6 +907,14 @@ impl Engine for EdgeRuntime {
             parser.finish()
         };
         stats.tokens = generated.len();
+        if stats.looped {
+            // Said whether or not timings are asked for: it is why a turn
+            // ended early.
+            eprintln!(
+                "generation stopped after {} tokens: it was repeating itself",
+                generated.len()
+            );
+        }
         if timing() {
             let [logits, sample, step] = spent.map(|d| d.as_secs_f32());
             eprintln!(
@@ -996,9 +1014,44 @@ impl ImageInput for EdgeRuntime {
     }
 }
 
+/// Whether generation has fallen into a loop: the last tokens are one
+/// block, from [`LOOP_SHORTEST`] to [`LOOP_LONGEST`] tokens long, three
+/// times over. Greedy decoding can repeat a sentence until the token limit;
+/// nothing new comes after the third time.
+fn looping(tokens: &[u32]) -> bool {
+    (LOOP_SHORTEST..=LOOP_LONGEST).any(|len| {
+        tokens.len() >= 3 * len && {
+            let end = tokens.len();
+            let last = &tokens[end - len..];
+            last == &tokens[end - 2 * len..end - len]
+                && last == &tokens[end - 3 * len..end - 2 * len]
+        }
+    })
+}
+
+/// The shortest and longest repeated block [`looping`] looks for, in
+/// tokens. Shorter blocks repeat in honest text, such as a row of dashes.
+const LOOP_SHORTEST: usize = 8;
+const LOOP_LONGEST: usize = 128;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_said_three_times_over_is_a_loop_and_twice_is_not() {
+        let block: Vec<u32> = (100..120).collect();
+        let mut tokens: Vec<u32> = vec![1, 2, 3];
+        tokens.extend(&block);
+        tokens.extend(&block);
+        assert!(!looping(&tokens));
+        tokens.extend(&block);
+        assert!(looping(&tokens));
+        // One token over and over is a loop once it is three blocks of the
+        // shortest length long.
+        assert!(!looping(&[7; 20]));
+        assert!(looping(&[7; 24]));
+    }
 
     #[test]
     fn segments_map_to_the_same_messages_as_the_remote_engine() {

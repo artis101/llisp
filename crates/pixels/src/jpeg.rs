@@ -22,7 +22,7 @@
 //! Progressive, lossless, arithmetic-coded, 12-bit and four-channel files
 //! are refused. Corrupt input is an error, never a panic.
 
-use super::{Image, Result, VisionError};
+use crate::{PixelError, Raster, Result};
 
 /// The largest side accepted, a guard before allocating.
 pub const MAX_SIDE: usize = 16384;
@@ -32,12 +32,12 @@ const FAST_SIZE: usize = 1 << FAST_BITS;
 const MARKER_NONE: u8 = 0xff;
 
 fn err<T>(why: impl Into<String>) -> Result<T> {
-    Err(VisionError::Jpeg(why.into()))
+    Err(PixelError::Jpeg(why.into()))
 }
 
 /// Decodes a baseline JPEG file to 8-bit RGB, row after row, top row
 /// first, as the reference's stb_image call does.
-pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
+pub fn decode(bytes: &[u8]) -> Result<Raster> {
     let mut jpeg = Box::new(Jpeg::new(bytes));
     jpeg.decode()?;
     jpeg.to_rgb()
@@ -816,7 +816,7 @@ impl<'a> Jpeg<'a> {
 
     /// `load_jpeg_image` with three output channels: upsampling and
     /// colour conversion, row by row.
-    fn to_rgb(&self) -> Result<Image> {
+    fn to_rgb(&self) -> Result<Raster> {
         let (w, h, n) = (self.img_x, self.img_y, self.img_n);
         let is_rgb = n == 3 && (self.rgb == 3 || (self.app14_color_transform == 0 && !self.jfif));
         struct Resample {
@@ -902,7 +902,7 @@ impl<'a> Jpeg<'a> {
                 }
             }
         }
-        Ok(Image {
+        Ok(Raster {
             width: w,
             height: h,
             rgb8,

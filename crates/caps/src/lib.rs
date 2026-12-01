@@ -5,6 +5,7 @@
 //! it did.
 
 mod host;
+pub mod image;
 pub mod mcp;
 mod media;
 mod prompt;

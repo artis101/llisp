@@ -26,6 +26,7 @@
   .col { max-width: 720px; margin: 0 auto; padding: 0 24px; }
 
   /* header */
+  html { scroll-padding-top: 76px; }
   header { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 82%, transparent);
            backdrop-filter: saturate(180%) blur(20px); -webkit-backdrop-filter: saturate(180%) blur(20px); }
   .bar { display: flex; align-items: center; gap: 12px; height: 60px; }
@@ -80,7 +81,7 @@
   .think > summary::-webkit-details-marker { display: none; }
   .think > summary::after { content: " ›"; display: inline-block; transition: transform .2s; }
   .think[open] > summary::after { transform: rotate(90deg); }
-  .think.live > summary .what { background: linear-gradient(90deg, var(--quiet) 30%, var(--ink) 50%, var(--quiet) 70%);
+  .think.live > summary .what, .looking-label { background: linear-gradient(90deg, var(--quiet) 30%, var(--ink) 50%, var(--quiet) 70%);
       background-size: 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shine 1.8s linear infinite; }
   @keyframes shine { from { background-position: 100% 0; } to { background-position: -200% 0; } }
   .think .thought { margin: 8px 0 4px; padding-left: 14px; border-left: 2px solid var(--hair); color: var(--quiet);
@@ -115,6 +116,14 @@
                 aspect-ratio: 4 / 3; object-fit: cover; }
 
   .fork { font-size: 13px; color: var(--quiet); margin: 6px 0 12px; }
+  .fork.sum { margin: 22px 0 6px; }
+  /* The model reading a picture: a light sweeps down it until it is read. */
+  .frames.looking { position: relative; }
+  .frames.looking::after { content: ""; position: absolute; inset: 0; max-width: 420px; border-radius: 14px; pointer-events: none;
+      background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--pop) 28%, transparent), transparent) no-repeat;
+      background-size: 100% 35%; animation: scan 1.4s ease-in-out infinite alternate; }
+  @keyframes scan { from { background-position: 0 -50%; } to { background-position: 0 150%; } }
+  .looking-label { font-size: 13px; margin-top: 6px; width: fit-content; }
   .threads { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
   .thread { min-width: 0; border-radius: 18px; padding: 14px 16px 16px; background: var(--soft); position: relative; transition: opacity .2s; }
   .thread::before { content: ""; position: absolute; inset: 0 auto auto 16px; width: 28px; height: 4px; border-radius: 0 0 4px 4px; background: var(--c); }
@@ -243,6 +252,7 @@ async function frameUrl(id) {
 function frame(id, alt) {
   const image = el("img"); image.alt = alt; image.loading = "lazy";
   frameUrl(id).then((url) => { image.src = url; }).catch(() => image.remove());
+  image.addEventListener("load", () => stick());
   image.addEventListener("click", () => { const box = $("lightbox"); box.querySelector("img").src = image.src; box.showModal(); });
   return image;
 }
@@ -282,6 +292,21 @@ class Exchange {
     this.body.replaceChildren(this.state);
     this.threads = new Map([[0, { box: this.body, turn: null }]]);
     this.calls = new Map();
+    this.looking = new Map();
+    this.forked = false;
+  }
+  /* A picture the model was handed is being read until its next turn
+     has read the prompt. */
+  look(n, frames) {
+    this.seen(n);
+    frames.classList.add("looking");
+    const label = el("div", "looking-label", "Looking at the picture");
+    frames.after(label);
+    this.looking.set(n, { frames, label });
+  }
+  seen(n) {
+    const l = this.looking.get(n); if (!l) return;
+    l.frames.classList.remove("looking"); l.label.remove(); this.looking.delete(n);
   }
   status(text, spinning) {
     this.state.replaceChildren(...(spinning ? [el("span", "spin")] : []), el("span", "", text));
@@ -313,8 +338,8 @@ class Exchange {
       case "queued": this.status("queued", true); break;
       case "start": this.status("reading the prompt", true); break;
       case "restart": this.reset(); this.status("trying again: " + (e.why || ""), true); break;
-      case "turn": { this.newTurn(n); if (!n) this.status("reading the prompt", true); break; }
-      case "prefilled": { if (!n) this.status("", false); const t = this.turnOf(n); t.prefill = e.ms; break; }
+      case "turn": { this.newTurn(n); if (!n && !this.forked && !this.looking.has(0)) this.status("reading the prompt", true); break; }
+      case "prefilled": { this.seen(n); if (!n) this.status("", false); const t = this.turnOf(n); t.prefill = e.ms; break; }
       case "thinking": {
         const t = this.turnOf(n);
         if (t.think.hidden) { t.think.hidden = false; t.think.classList.add("live"); t.thinkingSince = performance.now(); t.think.open = true; }
@@ -361,6 +386,7 @@ class Exchange {
         c.status.replaceChildren(el("span", "", fmt.ms(e.ms)), ...(ok ? [] : [el("span", "tag", e.status)]));
         c.result.textContent = e.text || "";
         for (const id of e.media || []) c.frames.append(frame(id, "Frame from " + c.capability));
+        if (ok && (e.media || []).length && !this.done) this.look(n, c.frames);
         break;
       }
       case "fork": {
@@ -373,9 +399,10 @@ class Exchange {
           card.append(h); grid.append(card);
           this.threads.set(th.thread, { box: card, turn: null, card, tag });
         }
-        this.body.append(head, grid); this.status("", false);
+        this.body.append(head, grid); this.status("", false); this.forked = true;
         break;
       }
+      case "summary": { this.forked = true; this.body.append(el("div", "fork sum", "Summary")); break; }
       case "thread": { const t = this.threads.get(n); if (t && t.card) { t.card.classList.remove("waiting"); t.card.classList.add("active"); t.tag.textContent = "working"; } break; }
       case "thread_end": {
         const t = this.threads.get(n); if (!t || !t.card) break;
@@ -407,6 +434,7 @@ class Exchange {
   }
   finish() {
     this.done = true; this.root.classList.remove("live"); this.status("", false);
+    for (const n of [...this.looking.keys()]) this.seen(n);
     this.root.querySelectorAll(".answer.live").forEach((n) => n.classList.remove("live"));
     for (const t of this.threads.values()) if (t.turn) this.stopThinking(t.turn, true);
   }
@@ -450,6 +478,10 @@ class Exchange {
           if (t.text) this.apply({ kind: "answer", thread: i + 1, text: t.text });
           this.apply({ kind: "thread_end", thread: i + 1, outcome: t });
         });
+        if (message.summary) {
+          this.apply({ kind: "summary" });
+          this.apply({ kind: "answer", thread: 0, text: message.summary });
+        }
       } else if (message.text) this.apply({ kind: "answer", thread: 0, text: message.text });
       this.apply({ kind: "done", outcome: message, text: message.text });
       return;
@@ -457,7 +489,20 @@ class Exchange {
   }
 }
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-function stick() { if (document.body.scrollHeight - scrollY - innerHeight < 300) scrollTo(0, document.body.scrollHeight); }
+/* Follow a reply as it grows, but never past its own top: the start of
+   what is being read stays below the header. */
+let following = true;
+addEventListener("scroll", () => { following = document.body.scrollHeight - scrollY - innerHeight < 300; }, { passive: true });
+function stick() {
+  if (!following) return;
+  let target = document.body.scrollHeight - innerHeight;
+  const last = $("log").lastElementChild, header = document.querySelector("header");
+  if (last && header) {
+    const top = last.getBoundingClientRect().top + scrollY - header.offsetHeight - 12;
+    target = Math.min(target, Math.max(top, scrollY));
+  }
+  scrollTo(0, target);
+}
 
 /* --- history --- */
 const history = () => { try { return JSON.parse(localStorage.getItem(HISTORY)) || []; } catch { return []; } };

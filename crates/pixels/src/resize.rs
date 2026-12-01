@@ -112,7 +112,7 @@ fn vertical(src: &[u8], w: usize, in_h: usize, out_h: usize) -> Vec<u8> {
 }
 
 /// `w x h` RGB pixels stretched to `out_w x out_h`.
-pub(super) fn bicubic(w: usize, h: usize, src: &[u8], out_w: usize, out_h: usize) -> Vec<u8> {
+pub fn bicubic(w: usize, h: usize, src: &[u8], out_w: usize, out_h: usize) -> Vec<u8> {
     let horiz;
     let (src, w) = if out_w != w {
         horiz = horizontal(src, w, h, out_w);

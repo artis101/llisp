@@ -34,8 +34,10 @@
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod device;
-mod jpeg;
-mod resize;
+/// The decoder and resize live with the rest of the pixel code.
+mod resize {
+    pub use llisp_pixels::resize::bicubic;
+}
 mod vit;
 
 #[cfg(test)]
@@ -45,7 +47,13 @@ use std::{fmt, path::Path};
 
 use crate::gguf::GgufError;
 
-pub use jpeg::{MAX_SIDE, decode_jpeg};
+pub use llisp_pixels::jpeg::MAX_SIDE;
+
+/// Decodes a baseline JPEG file to 8-bit RGB, as the reference's stb_image
+/// call does. The decoder is [`llisp_pixels::jpeg`].
+pub fn decode_jpeg(bytes: &[u8]) -> Result<Image> {
+    llisp_pixels::jpeg::decode(bytes).map_err(|error| VisionError::Jpeg(error.to_string()))
+}
 pub use vit::{Hparams, Projector};
 
 /// Why an image could not be read or embedded, or a file loaded.
@@ -94,12 +102,7 @@ pub type Result<T> = std::result::Result<T, VisionError>;
 
 /// An 8-bit RGB image: `height` rows of `width` pixels of three bytes,
 /// top row first.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Image {
-    pub width: usize,
-    pub height: usize,
-    pub rgb8: Vec<u8>,
-}
+pub type Image = llisp_pixels::Raster;
 
 /// What the projector gives for one image: `rows` embeddings of `width`
 /// values, one after another.

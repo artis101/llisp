@@ -49,6 +49,12 @@ impl MediaStore {
         Ok(handle)
     }
 
+    /// The area the store keeps its files in, for what is kept beside
+    /// them, such as how a view was made.
+    pub(crate) fn area(&self) -> &Area {
+        &self.area
+    }
+
     /// The bytes a handle names. A handle's id is only ever used as a plain
     /// file name inside the store, so a forged id cannot reach outside it.
     pub fn get(&self, handle: &MediaHandle) -> Result<Vec<u8>, AreaError> {

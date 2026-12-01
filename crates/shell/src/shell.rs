@@ -40,6 +40,11 @@ fn signature(schema: &serde_json::Value) -> String {
             } else {
                 "?"
             };
+            // A closed set reads as its choices.
+            if let Some(choices) = property["enum"].as_array() {
+                let choices: Vec<&str> = choices.iter().filter_map(|c| c.as_str()).collect();
+                return format!("{name}{optional}: {}", choices.join(" | "));
+            }
             let kind = property["type"].as_str().unwrap_or("any");
             format!("{name}{optional}: {kind}")
         })
@@ -88,6 +93,13 @@ impl Shell {
             for capability in capabilities {
                 host.register(capability)?;
             }
+        }
+
+        // Images are the shell's own: the model can look closer at any
+        // picture and mark it, whatever it came from.
+        let media = llisp_caps::MediaStore::open(&state)?;
+        for capability in llisp_caps::image::capabilities(media) {
+            host.register(capability)?;
         }
 
         // Channels, by name. Each brings the capabilities the model uses to

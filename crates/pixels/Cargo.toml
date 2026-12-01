@@ -1,0 +1,12 @@
+[package]
+name = "llisp-pixels"
+description = "Pixels: JPEG in and out, resizing, cropping and simple drawing, in plain Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]

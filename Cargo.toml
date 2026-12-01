@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/core",
+    "crates/pixels",
     "crates/engine",
     "crates/runtime",
     "crates/caps",
@@ -28,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 llisp-core = { path = "crates/core", version = "0.0.1" }
+llisp-pixels = { path = "crates/pixels", version = "0.0.1" }
 llisp-engine = { path = "crates/engine", version = "0.0.1" }
 llisp-runtime = { path = "crates/runtime", version = "0.0.1" }
 llisp-caps = { path = "crates/caps", version = "0.0.1" }

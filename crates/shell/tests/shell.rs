@@ -32,7 +32,7 @@ fn an_event_and_a_question_go_through_the_whole_path() {
     let config = config("path");
     let state = config.state_dir.clone();
     let engine = MockEngine::new([
-        call("camera.list", json!({})),
+        call("notes.read", json!({})),
         Output::Text("Two cameras: front-door and cabin.".to_string()),
         call(
             "notes.append",
@@ -53,15 +53,16 @@ fn an_event_and_a_question_go_through_the_whole_path() {
         shell.answer(question).unwrap().text.as_deref(),
         Some("Two cameras: front-door and cabin.")
     );
-    let with_conversation = shell.context().segments().len();
-    assert!(with_conversation > prefix_only);
+    // Every message is a conversation of its own: once answered, the
+    // context is back to the prefix.
+    assert_eq!(shell.context().segments().len(), prefix_only);
 
     // The event ends on its stop rule, with no turn spent on an answer, and
-    // is cut off the context: the conversation is as it was.
+    // is cut off the context too.
     assert_eq!(shell.step().unwrap(), Some(event));
     let answer = shell.answer(event).unwrap().clone();
     assert_eq!((&answer.outcome, &answer.text), (&Outcome::Finished, &None));
-    assert_eq!(shell.context().segments().len(), with_conversation);
+    assert_eq!(shell.context().segments().len(), prefix_only);
     assert_eq!(shell.step().unwrap(), None);
 
     // The shell stamps the note; the model did not supply the time.
@@ -92,9 +93,9 @@ fn an_event_and_a_question_go_through_the_whole_path() {
 #[test]
 fn a_call_outside_the_policy_is_refused_and_the_model_is_told() {
     let engine = MockEngine::new([
-        // `camera.list` exists, but the `protect` policy does not grant it.
-        call("camera.list", json!({})),
-        Output::Text("I could not list the cameras.".to_string()),
+        // `notes.read` exists, but the `protect` policy does not grant it.
+        call("notes.read", json!({})),
+        Output::Text("I could not read the notes.".to_string()),
     ]);
     let mut shell = Shell::load(config("refuse"), Box::new(engine)).unwrap();
     let event = shell
@@ -107,7 +108,7 @@ fn a_call_outside_the_policy_is_refused_and_the_model_is_told() {
     let run = shell.audit().run(&answer.run).unwrap();
     assert!(run.iter().any(|record| matches!(
         &record.event,
-        Event::Result { status: Status::Refused, capability, .. } if capability == "camera.list"
+        Event::Result { status: Status::Refused, capability, .. } if capability == "notes.read"
     )));
     assert!(matches!(
         run.last().unwrap().event,
@@ -179,13 +180,33 @@ fn an_engine_without_a_prefix_cache_takes_the_fallback() {
 }
 
 #[test]
+fn a_question_at_its_limit_gets_one_turn_to_answer_with_no_calls() {
+    let mut config = config("last-word");
+    config.policies[0].limits.turns = 2;
+    let engine = MockEngine::new([
+        call("notes.read", json!({})),
+        call("notes.read", json!({})),
+        Output::Text("From what I read: nothing new.".to_string()),
+    ]);
+    let mut shell = Shell::load(config, Box::new(engine)).unwrap();
+    let id = shell.ask("Look at everything.").unwrap();
+    shell.step().unwrap();
+    let answer = shell.answer(id).unwrap();
+    assert_eq!(answer.outcome, Outcome::Finished);
+    assert_eq!(
+        answer.text.as_deref(),
+        Some("From what I read: nothing new.")
+    );
+}
+
+#[test]
 fn a_run_stops_at_its_turn_limit() {
     let mut config = config("limit");
     config.policies[0].limits.turns = 2;
     let engine = MockEngine::new([
-        call("camera.list", json!({})),
-        call("camera.list", json!({})),
-        call("camera.list", json!({})),
+        call("notes.read", json!({})),
+        call("notes.read", json!({})),
+        call("notes.read", json!({})),
     ]);
     let mut shell = Shell::load(config, Box::new(engine)).unwrap();
     let id = shell.ask("Loop forever.").unwrap();
@@ -324,12 +345,14 @@ fn a_channel_that_polls_is_pumped_into_the_queue() {
 
 #[test]
 fn a_question_with_no_answer_is_not_kept_as_the_conversation() {
-    // The first question runs out of turns; the second is answered. The
-    // first must not sit in the context for the second to run into.
+    // The first question runs out of turns, and its last turn, with no
+    // calls allowed, calls anyway; the second is answered. The first must
+    // not sit in the context for the second to run into.
     let mut config = config("unanswered");
     config.policies[0].limits.turns = 1;
     let engine = MockEngine::new([
-        call("camera.list", json!({})),
+        call("notes.read", json!({})),
+        call("notes.read", json!({})),
         Output::Text("Hello.".to_string()),
     ]);
     let mut shell = Shell::load(config, Box::new(engine)).unwrap();
@@ -346,8 +369,8 @@ fn a_question_with_no_answer_is_not_kept_as_the_conversation() {
         shell.answer(second).unwrap().text.as_deref(),
         Some("Hello.")
     );
-    // Header, question, answer.
-    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+    // Answered, and gone from the context: the next question starts fresh.
+    assert_eq!(shell.context().segments().len(), prefix_only);
 }
 
 #[test]
@@ -409,6 +432,8 @@ fn a_question_about_two_things_is_answered_in_two_threads() {
         call("notes.read", json!({ "last": 2 })),
         Output::Text("The last note is empty.".to_string()),
         Output::Text("The last two notes are empty.".to_string()),
+        // The two answers, brought together.
+        Output::Text("There are no notes yet.".to_string()),
     ]);
     let mut shell = Shell::load(config, Box::new(engine)).unwrap();
     let prefix_only = shell.context().segments().len();
@@ -425,12 +450,10 @@ fn a_question_about_two_things_is_answered_in_two_threads() {
         answer.threads[1].text.as_deref(),
         Some("The last two notes are empty.")
     );
-    assert_eq!(
-        answer.text.as_deref(),
-        Some("1: The last note is empty.\n\n2: The last two notes are empty.")
-    );
-    // What stays is the question and the threads' answers together.
-    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+    assert_eq!(answer.text.as_deref(), Some("There are no notes yet."));
+    assert_eq!(answer.summary.as_deref(), Some("There are no notes yet."));
+    // Answered, the question leaves the context.
+    assert_eq!(shell.context().segments().len(), prefix_only);
 
     // Each thread is on the record under its own number.
     let run = shell.audit().run(&answer.run).unwrap();
@@ -464,11 +487,12 @@ fn a_question_about_two_things_is_answered_in_two_threads() {
     assert_eq!(kinds.first(), Some(&"queued"));
     assert!(kinds.contains(&"fork"));
     assert_eq!(kinds.iter().filter(|kind| **kind == "thread").count(), 2);
+    assert!(kinds.contains(&"summary"));
     assert_eq!(kinds.last(), Some(&"done"));
 }
 
 #[test]
-fn clearing_the_conversation_leaves_only_the_prefix() {
+fn every_question_starts_from_the_prefix_and_clearing_changes_nothing() {
     let engine = MockEngine::new([
         Output::Text("Hello.".to_string()),
         Output::Text("Hello again.".to_string()),
@@ -477,18 +501,14 @@ fn clearing_the_conversation_leaves_only_the_prefix() {
     let prefix_only = shell.context().segments().len();
     shell.ask("Hello?").unwrap();
     shell.step().unwrap();
-    assert_eq!(shell.context().segments().len(), prefix_only + 3);
+    assert_eq!(shell.context().segments().len(), prefix_only);
 
+    // `/clear` still works, and has nothing left to clear.
     shell.ingress().clear_conversation();
-    shell.ask("Hello?").unwrap();
+    let second = shell.ask("Hello?").unwrap();
     shell.step().unwrap();
-    // Only the new question and its answer follow the prefix.
-    assert_eq!(shell.context().segments().len(), prefix_only + 3);
-    let texts: Vec<&str> = shell.context().segments()[prefix_only..]
-        .iter()
-        .map(|segment| segment.text.as_str())
-        .collect();
-    assert_eq!(texts[2], "Hello again.");
+    assert_eq!(shell.answer(second).unwrap().text.as_deref(), Some("Hello again."));
+    assert_eq!(shell.context().segments().len(), prefix_only);
 }
 
 #[test]
