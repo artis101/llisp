@@ -53,8 +53,14 @@ pub enum EngineConfig {
     Mock,
     /// An OpenAI- or Anthropic-compatible endpoint.
     Remote { base_url: String, model: String },
-    /// The project's own runtime on this device.
-    Edge { model: ModelRef },
+    /// The project's own runtime on this device. `effort` is how hard the
+    /// model is asked to think: `none`, `minimal`, `low`, `medium`, `high`
+    /// (the default) or `max`, or a number from 0.0 to 0.99.
+    Edge {
+        model: ModelRef,
+        #[serde(default)]
+        effort: Option<String>,
+    },
 }
 
 impl EngineConfig {
@@ -70,7 +76,7 @@ impl EngineConfig {
                 path: None,
                 projector: None,
             },
-            EngineConfig::Edge { model } => model.clone(),
+            EngineConfig::Edge { model, .. } => model.clone(),
         }
     }
 }
@@ -102,6 +108,10 @@ pub enum Wake {
     Always,
     /// A signal whose key is already in the event log never wakes the model.
     OncePerKey,
+    /// A signal whose key and body are both already in the event log never
+    /// wakes the model: an exact repeat. An update to an event, with the
+    /// same key and something new to say, wakes it again.
+    OncePerBody,
 }
 
 impl Config {

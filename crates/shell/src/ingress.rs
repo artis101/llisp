@@ -24,7 +24,7 @@ use std::{
 
 use llisp_audit::{AuditLog, Outcome};
 use llisp_caps::{Area, AreaError};
-use llisp_channels::Signal;
+use llisp_channels::{Receive, Signal};
 use llisp_core::{Draft, MessageId, Priority, Trigger, now};
 use llisp_engine::Description;
 use llisp_queue::Queue;
@@ -34,6 +34,10 @@ use serde_json::{Value, json};
 use crate::{Error, config::Wake};
 
 const EVENT_LOG: &str = "events.jsonl";
+
+/// How long a payload whose messages never finished is kept, for a look at
+/// what went wrong.
+const PAYLOAD_KEPT: Duration = Duration::from_secs(7 * 86_400);
 
 /// How many messages keep their live record in memory for the page.
 const LIVE_KEPT: usize = 64;
@@ -139,6 +143,8 @@ struct SavedAnswer {
 struct Inner {
     ask: Route,
     channels: BTreeMap<String, Route>,
+    /// Channels posted to in their own format, by name.
+    receivers: BTreeMap<String, Box<dyn Receive>>,
     queue: Mutex<Queue>,
     answers: Mutex<Answers>,
     vitals: Mutex<Vitals>,
@@ -150,6 +156,8 @@ struct Inner {
     /// The event log, as ingress writes it and as wake rules read it.
     events: Area,
     events_seen: Area,
+    /// Posted payloads, each kept until the messages made from it finish.
+    payloads: Area,
     audit: AuditLog,
 }
 
@@ -166,13 +174,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Ingress {
+    // Each part is handed over once, at load, by the one caller.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         ask: Route,
         channels: BTreeMap<String, Route>,
+        receivers: BTreeMap<String, Box<dyn Receive>>,
         queue: Queue,
         audit: AuditLog,
         events: Area,
         events_seen: Area,
+        payloads: Area,
         answers_path: Option<PathBuf>,
     ) -> Result<Ingress, Error> {
         // Answers survive a restart: one line each, read back here.
@@ -199,10 +211,11 @@ impl Ingress {
                 queue.done(*id)?;
             }
         }
-        Ok(Ingress {
+        let ingress = Ingress {
             inner: Arc::new(Inner {
                 ask,
                 channels,
+                receivers,
                 queue: Mutex::new(queue),
                 answers: Mutex::new(Answers {
                     path: answers_path,
@@ -218,9 +231,12 @@ impl Ingress {
                 clear: AtomicBool::new(false),
                 events,
                 events_seen,
+                payloads,
                 audit,
             }),
-        })
+        };
+        ingress.sweep_payloads()?;
+        Ok(ingress)
     }
 
     /// The owner asks something. Returns at once with an id.
@@ -232,6 +248,7 @@ impl Ingress {
             body: text.to_string(),
             attachments: Vec::new(),
             coalesce_key: None,
+            payload: None,
         };
         let id = self.queue().submit(draft, route.priority)?;
         self.emit(id, json!({ "kind": "queued" }));
@@ -242,6 +259,15 @@ impl Ingress {
     /// event log first; `None` means the channel's wake rule kept it from
     /// the model.
     pub fn arrive(&self, channel: &str, signal: Signal) -> Result<Option<MessageId>, Error> {
+        self.arrive_from(channel, signal, None)
+    }
+
+    fn arrive_from(
+        &self,
+        channel: &str,
+        signal: Signal,
+        payload: Option<&str>,
+    ) -> Result<Option<MessageId>, Error> {
         let route = self
             .inner
             .channels
@@ -250,13 +276,27 @@ impl Ingress {
         // One lock across the check and the write, so two copies of a
         // signal arriving together cannot both pass the wake rule.
         let mut queue = self.queue();
-        let seen = route.wake == Wake::OncePerKey && self.seen(channel, &signal.key)?;
-        let line = json!({
+        let seen = match route.wake {
+            Wake::Always => false,
+            Wake::OncePerKey => self.seen(channel, &signal.key, None)?,
+            Wake::OncePerBody => self.seen(channel, &signal.key, Some(&signal.body))?,
+        };
+        let mut line = json!({
             "at": now(),
             "channel": channel,
             "key": signal.key,
             "body": signal.body,
         });
+        if !signal.attachments.is_empty() {
+            line["media"] = signal
+                .attachments
+                .iter()
+                .map(|handle| Value::from(handle.id.clone()))
+                .collect();
+        }
+        if !signal.remarks.is_empty() {
+            line["remarks"] = json!(signal.remarks);
+        }
         self.inner
             .events
             .append_line(EVENT_LOG, &line.to_string())?;
@@ -271,11 +311,88 @@ impl Ingress {
             coalesce_key: Some(format!("{channel}/{}", signal.key)),
             body: signal.body,
             attachments: signal.attachments,
+            payload: payload.map(str::to_string),
         };
         let id = queue.submit(draft, route.priority)?;
         drop(queue);
         self.emit(id, json!({ "kind": "queued" }));
         Ok(Some(id))
+    }
+
+    /// A payload posted to a channel in its sender's own format. `None`
+    /// when no channel of this name is posted to that way or the secret
+    /// does not open it: the caller cannot tell which. Otherwise each
+    /// signal it decoded to arrives as by [`Ingress::arrive`].
+    pub fn receive(
+        &self,
+        channel: &str,
+        secret: &str,
+        payload: &[u8],
+    ) -> Option<Result<Vec<Option<MessageId>>, Error>> {
+        let receiver = self.inner.receivers.get(channel)?;
+        if !receiver.opens(secret) {
+            return None;
+        }
+        Some((|| {
+            // On disk before anything is made of it. A payload that does
+            // not decode stays, for a look at what came.
+            let name = format!("{}.json", llisp_core::digest(payload));
+            self.inner.payloads.write(&name, payload)?;
+            let signals = receiver
+                .receive(payload)
+                .map_err(|error| Error::Channel(format!("`{channel}`: {error}")))?;
+            let queued = signals
+                .into_iter()
+                .map(|signal| self.arrive_from(channel, signal, Some(&name)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            // Every signal kept from the model by its wake rule: nothing
+            // is left to do with it.
+            self.release_payload(&name)?;
+            self.sweep_payloads()?;
+            Ok(queued)
+        })())
+    }
+
+    /// Delete a payload once no waiting or running message needs it.
+    pub(crate) fn release_payload(&self, name: &str) -> Result<(), Error> {
+        let queue = self.queue();
+        if !queue.holds_payload(name) {
+            self.inner.payloads.remove(name)?;
+        }
+        Ok(())
+    }
+
+    /// Delete payloads no message needs that are older than
+    /// [`PAYLOAD_KEPT`]: those whose messages failed or were replaced.
+    fn sweep_payloads(&self) -> Result<(), Error> {
+        let files = self.inner.payloads.list()?;
+        let queue = self.queue();
+        for (name, changed) in files {
+            let old = changed.elapsed().is_ok_and(|age| age > PAYLOAD_KEPT);
+            if old && !queue.holds_payload(&name) {
+                self.inner.payloads.remove(&name)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The latest events from the event log, newest first, every channel
+    /// or one. Each is the line as ingress wrote it.
+    pub fn event_log(&self, channel: Option<&str>, limit: usize) -> Result<Vec<Value>, Error> {
+        let log = match self.inner.events_seen.read(EVENT_LOG) {
+            Ok(log) => log,
+            Err(AreaError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Ok(log
+            .lines()
+            .rev()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| channel.is_none_or(|name| event["channel"] == name))
+            .take(limit)
+            .collect())
     }
 
     /// Start a fresh conversation: the next message finds only the warm
@@ -418,7 +535,7 @@ impl Ingress {
         Ok(())
     }
 
-    fn seen(&self, channel: &str, key: &str) -> Result<bool, Error> {
+    fn seen(&self, channel: &str, key: &str, text: Option<&str>) -> Result<bool, Error> {
         let log = match self.inner.events_seen.read(EVENT_LOG) {
             Ok(log) => log,
             Err(AreaError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -429,6 +546,10 @@ impl Ingress {
         Ok(log
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|event| event["channel"] == channel && event["key"] == key))
+            .any(|event| {
+                event["channel"] == channel
+                    && event["key"] == key
+                    && text.is_none_or(|text| event["body"] == text)
+            }))
     }
 }

@@ -153,6 +153,7 @@ impl Shell {
         threads: Vec<ThreadAnswer>,
     ) -> Result<(), Error> {
         let event = json!({ "kind": "done", "outcome": outcome, "text": text });
+        let outcome_finished = outcome == Outcome::Finished;
         self.ingress.record(
             id,
             Answer {
@@ -162,7 +163,15 @@ impl Shell {
                 threads,
             },
         )?;
+        let payload = self.ingress.queue().payload_of(id);
+        let finished = outcome_finished;
         self.ingress.queue().done(id)?;
+        // Handled: the payload it came from is no longer needed, unless
+        // another message made from it still waits. A run that did not
+        // finish keeps it, for a look at what went wrong.
+        if let (Some(payload), true) = (payload, finished) {
+            self.ingress.release_payload(&payload)?;
+        }
         self.ingress.emit(id, event);
         self.ingress.close(id);
         Ok(())

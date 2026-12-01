@@ -102,6 +102,35 @@ impl Area {
         Ok(())
     }
 
+    /// Remove a file. Removing one that is not there is not an error.
+    pub fn remove(&self, name: &str) -> Result<(), AreaError> {
+        if self.mode < Mode::Write {
+            return Err(AreaError::NotAllowed("remove"));
+        }
+        match fs::remove_file(self.file(name)?) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The files in the area, with when each was last changed.
+    pub fn list(&self) -> Result<Vec<(String, std::time::SystemTime)>, AreaError> {
+        if self.mode == Mode::Append {
+            return Err(AreaError::NotAllowed("list"));
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                files.push((name.to_string(), meta.modified()?));
+            }
+        }
+        Ok(files)
+    }
+
     pub fn write(&self, name: &str, content: &[u8]) -> Result<(), AreaError> {
         if self.mode < Mode::Write {
             return Err(AreaError::NotAllowed("write"));

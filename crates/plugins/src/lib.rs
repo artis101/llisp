@@ -5,6 +5,7 @@
 //! A plugin adds capabilities. Where information comes from is a different
 //! thing: that is a channel, in `llisp-channels`.
 
+pub mod events;
 pub mod notes;
 
 use std::fmt;
@@ -45,7 +46,7 @@ impl From<AreaError> for PluginError {
 }
 
 /// Every plugin that can be named in the shell's config.
-pub const NAMES: [&str; 1] = ["notes"];
+pub const NAMES: [&str; 2] = ["notes", "events"];
 
 /// Build one plugin's capabilities.
 ///
@@ -58,6 +59,7 @@ pub fn load(
 ) -> Result<Vec<Box<dyn Capability>>, PluginError> {
     match name {
         "notes" => notes::load(state),
+        "events" => events::load(state),
         _ => Err(PluginError::Unknown(name.to_string())),
     }
 }

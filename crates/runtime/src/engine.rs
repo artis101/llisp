@@ -490,6 +490,8 @@ pub struct EdgeRuntime {
     #[allow(clippy::type_complexity)]
     projector:
         Option<Box<dyn Fn(&std::path::Path) -> std::result::Result<Box<dyn Embedder>, String>>>,
+    /// How hard the model is asked to think.
+    effort: Effort,
 }
 
 impl Default for EdgeRuntime {
@@ -507,7 +509,14 @@ impl EdgeRuntime {
             fast: std::env::var_os("LLISP_NO_FORWARD").is_none(),
             media_dir: None,
             projector: None,
+            effort: Effort::default(),
         }
+    }
+
+    /// Ask the model to think this hard; [`Effort::High`] if not said.
+    pub fn with_effort(mut self, effort: Effort) -> Self {
+        self.effort = effort;
+        self
     }
 
     /// The runtime on the device this machine has.
@@ -552,9 +561,10 @@ impl EdgeRuntime {
 
     fn prepare(&mut self, context: &[Segment]) -> Result<(u32, u32, Region)> {
         let dir = self.media_dir.clone();
+        let effort = self.effort;
         let loaded = self.loaded()?;
         let (messages, media) = messages(context)?;
-        let prompt = chat::render(&messages, Effort::default()).map_err(backend)?;
+        let prompt = chat::render(&messages, effort).map_err(backend)?;
         let started = Instant::now();
         let items = loaded.items(&prompt, &media, dir.as_ref())?;
         let read = started.elapsed();

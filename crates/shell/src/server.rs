@@ -30,7 +30,8 @@ use crate::{Error, Ingress, Status};
 
 const PAGE: &str = include_str!("page.html");
 const MAX_HEADER: usize = 16 * 1024;
-const MAX_BODY: usize = 256 * 1024;
+/// Big enough for a webhook with an image inline.
+const MAX_BODY: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 32;
 /// How long an event stream waits before it sends a blank line.
@@ -151,6 +152,16 @@ impl Server {
                 body: PAGE.as_bytes().to_vec(),
             };
         }
+        // The one route a URL secret opens. Matched before the token, so a
+        // device that can only post to a URL can push; never the token in
+        // a URL.
+        // `/v1/agent/trigger/<name>/<secret>` is the URL the earlier agent
+        // server took, so a sender set up for it keeps working unchanged.
+        if let (true, ["channels", name, secret] | ["v1", "agent", "trigger", name, secret]) =
+            (post, segments.as_slice())
+        {
+            return self.receive(name, secret, request);
+        }
         if !self.authorized(request) {
             return Response::error(401, "this needs the device token");
         }
@@ -166,11 +177,15 @@ impl Server {
             }
             ["conversation", "clear"] => Ok(Response::error(405, "wrong method for this route")),
             ["channels", name] if post => self.arrive(name, request),
+            ["events"] if get => self.event_log(&request.query),
             ["runs"] if get => self.runs(&request.query),
             ["runs", id] if get => self.run(id),
             ["notes"] if get => Ok(self.notes()),
             ["media", id] if get => Ok(self.media(id)),
-            ["health" | "metrics" | "messages" | "runs" | "notes", ..]
+            [
+                "health" | "metrics" | "messages" | "runs" | "notes" | "events",
+                ..,
+            ]
             | ["channels" | "media", _] => Ok(Response::error(405, "wrong method for this route")),
             _ => Ok(Response::error(404, "no such route")),
         };
@@ -315,6 +330,53 @@ impl Server {
             202,
             json!({ "recorded": true, "id": queued.map(|id| id.to_string()) }),
         ))
+    }
+
+    /// A payload in a channel's own format. An unknown channel and a wrong
+    /// secret get the same answer.
+    fn receive(&self, channel: &str, secret: &str, request: &Request) -> Response {
+        match self.ingress.receive(channel, secret, &request.body) {
+            None => Response::error(404, "no such route"),
+            Some(Ok(queued)) => Response::json(
+                202,
+                json!({
+                    "recorded": queued.len(),
+                    "ids": queued.iter().flatten().map(|id| id.to_string()).collect::<Vec<_>>(),
+                }),
+            ),
+            Some(Err(Error::Channel(why))) => Response::error(400, &why),
+            Some(Err(error)) => Response::error(503, &error.to_string()),
+        }
+    }
+
+    /// The latest events, newest first. `?limit=` caps how many and
+    /// `?channel=` keeps one channel. Each carries the note lines that name
+    /// its key, so the page shows what the model made of it.
+    fn event_log(&self, query: &str) -> Result<Response, Error> {
+        let param = |name: &str| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        let limit = param("limit")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(50)
+            .min(500);
+        let mut events = self.ingress.event_log(param("channel"), limit)?;
+        let notes =
+            fs::read_to_string(self.state_dir.join("notes").join("notes.md")).unwrap_or_default();
+        for event in &mut events {
+            let key = event["key"].as_str().unwrap_or_default().to_string();
+            // A short key such as `tick` would match notes by accident.
+            if key.len() < 8 {
+                continue;
+            }
+            let matching: Vec<&str> = notes.lines().filter(|line| line.contains(&key)).collect();
+            if !matching.is_empty() {
+                event["notes"] = json!(matching);
+            }
+        }
+        Ok(Response::json(200, json!({ "events": events })))
     }
 
     /// The latest audit records, newest last. `?limit=` caps how many.

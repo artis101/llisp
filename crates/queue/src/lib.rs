@@ -208,6 +208,26 @@ impl Queue {
         self.save()
     }
 
+    /// Whether a waiting or running message was decoded from this payload.
+    pub fn holds_payload(&self, payload: &str) -> bool {
+        self.saved
+            .entries
+            .iter()
+            .any(|entry| entry.message.draft.payload.as_deref() == Some(payload))
+    }
+
+    /// The payload a waiting or running message was decoded from.
+    pub fn payload_of(&self, id: MessageId) -> Option<String> {
+        self.saved
+            .entries
+            .iter()
+            .find(|entry| entry.message.id == id)?
+            .message
+            .draft
+            .payload
+            .clone()
+    }
+
     /// Whether a message is still waiting or running.
     pub fn contains(&self, id: MessageId) -> bool {
         self.saved
@@ -260,6 +280,7 @@ mod tests {
             body: body.to_string(),
             attachments: Vec::new(),
             coalesce_key: key.map(str::to_string),
+            payload: None,
         }
     }
 

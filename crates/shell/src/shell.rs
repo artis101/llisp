@@ -93,12 +93,16 @@ impl Shell {
         // Channels, by name. Each brings the capabilities the model uses to
         // look into it.
         let mut channels = BTreeMap::new();
+        let mut receivers = BTreeMap::new();
         for channel in &config.channels {
             let settings = config.channel_settings(channel)?;
             let mut loaded = llisp_channels::load(&channel.kind, settings, &state)
                 .map_err(|error| Error::Channel(format!("`{}`: {error}", channel.name)))?;
             for capability in loaded.capabilities() {
                 host.register(capability)?;
+            }
+            if let Some(receiver) = loaded.receiver() {
+                receivers.insert(channel.name.clone(), receiver);
             }
             if channels.insert(channel.name.clone(), loaded).is_some() {
                 return Err(Error::Channel(format!(
@@ -199,10 +203,12 @@ impl Shell {
                 .iter()
                 .map(|channel| (channel.name.clone(), route(&channel.policy, channel.wake)))
                 .collect(),
+            receivers,
             queue,
             audit.clone(),
             grant(&Effect::Append("events".to_string()))?,
             grant(&Effect::Read("events".to_string()))?,
+            grant(&Effect::Write("payloads".to_string()))?,
             Some(config.state_dir.join("answers.jsonl")),
         )?;
         ingress.describe(&engine.describe());

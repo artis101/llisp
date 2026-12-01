@@ -232,6 +232,22 @@ pub enum Effort {
 }
 
 impl Effort {
+    /// An effort by its name, as in a config: `none`, `minimal`, `low`,
+    /// `medium`, `high`, `max` (or `xhigh`), or a number from 0.0 to 0.99.
+    pub fn named(name: &str) -> Option<Effort> {
+        let effort = match name.trim().to_ascii_lowercase().as_str() {
+            "none" => Effort::None,
+            "minimal" => Effort::Minimal,
+            "low" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "max" | "xhigh" => Effort::Max,
+            other => Effort::Level(other.parse().ok()?),
+        };
+        effort.text().ok()?;
+        Some(effort)
+    }
+
     pub fn level(self) -> f64 {
         match self {
             Effort::None => 0.0,
@@ -1094,6 +1110,16 @@ mod tests {
         }
         assert_eq!(prompt.parts, joined);
         assert_eq!(prompt.images(), 2);
+    }
+
+    #[test]
+    fn an_effort_is_found_by_its_name_or_number() {
+        assert_eq!(Effort::named("medium"), Some(Effort::Medium));
+        assert_eq!(Effort::named(" High "), Some(Effort::High));
+        assert_eq!(Effort::named("xhigh"), Some(Effort::Max));
+        assert_eq!(Effort::named("0.5"), Some(Effort::Level(0.5)));
+        assert_eq!(Effort::named("1.5"), None);
+        assert_eq!(Effort::named("loud"), None);
     }
 
     #[test]

@@ -99,6 +99,15 @@
   .status { margin-left: auto; flex: none; font: 12px var(--sans); display: flex; gap: 8px; align-items: center; }
   .status .spin { width: 6px; height: 6px; }
   .tag { color: var(--pop); font-weight: 500; }
+  .events { display: flex; flex-direction: column; gap: 2px; }
+  .event { display: grid; grid-template-columns: 96px 1fr; gap: 14px; padding: 10px 0; border-bottom: 1px solid var(--hair); }
+  .event.bare { grid-template-columns: 1fr; }
+  .event img { width: 96px; height: 64px; object-fit: cover; border-radius: 8px; background: var(--soft); cursor: zoom-in; }
+  .event .when { font-size: 12px; color: var(--quiet); font-variant-numeric: tabular-nums; }
+  .event .what { font-size: 15px; overflow-wrap: anywhere; }
+  .event .seen { font-size: 14px; color: var(--quiet); margin-top: 2px; overflow-wrap: anywhere; }
+  .event .seen.none { font-style: italic; }
+  .event .ask-this { background: none; border: 0; padding: 0; margin-top: 4px; color: var(--pop); font-size: 13px; cursor: pointer; }
   .result { display: none; margin-top: 6px; font: 12px/1.5 var(--mono); color: var(--quiet); white-space: pre-wrap; overflow-wrap: anywhere; }
   .call.open .result { display: block; }
   .frames { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
@@ -457,7 +466,7 @@ function remember(entry) { const list = history().concat(entry).slice(-30); loca
 function hello() {
   const box = el("div", "hello");
   const h = el("h1"); h.append("What would you", el("br"), "like to ", el("i", "", "know?")); box.append(h);
-  box.append(el("p", "", "LLisp looks through your cameras, keeps notes and answers. Ask about several things at once and each gets a thread of its own. Type /clear to start over."));
+  box.append(el("p", "", "LLisp looks through your cameras, keeps notes and answers. Ask about several things at once and each gets a thread of its own. Type /events to read what the cameras reported, /clear to start over."));
   const chips = el("div", "chips");
   for (const text of ["What's happening in the cabin and outside?", "Who is in the living room?", "What happened overnight?"]) {
     const chip = el("button", "chip", text); chip.type = "button";
@@ -469,6 +478,7 @@ function hello() {
 
 /* Slash commands act on the machine, not the model. */
 async function command(text) {
+  if (text === "/events" || text.startsWith("/events ")) return showEvents(text.slice(7).trim());
   if (text === "/clear") {
     try { await api("/conversation/clear", { method: "POST" }); }
     catch (error) { if (error.message === "unauthorized") return; }
@@ -478,9 +488,42 @@ async function command(text) {
     return;
   }
   const note = el("div", "exchange");
-  note.append(el("div", "note", "Unknown command " + text + ". Try /clear to start a fresh conversation."));
+  note.append(el("div", "note", "Unknown command " + text + ". Try /clear to start a fresh conversation, or /events to read what arrived."));
   $("log").querySelector(".hello")?.remove();
   $("log").append(note); stick();
+}
+
+/* /events [words]: what arrived on the channels, newest first, with the
+   picture and what the model noted. Ask about one and the question names it. */
+async function showEvents(words) {
+  const box = el("div", "exchange");
+  box.append(el("div", "q", "/events" + (words ? " " + words : "")));
+  const list = el("div", "events"); box.append(list);
+  $("log").querySelector(".hello")?.remove();
+  $("log").append(box); stick();
+  let events;
+  try { events = (await (await api("/events?limit=200")).json()).events || []; }
+  catch (error) { if (error.message !== "unauthorized") list.append(el("div", "note", "Could not read the events: " + error.message)); return; }
+  const want = words.toLowerCase();
+  const shown = events.filter((e) => !want || (e.body + " " + (e.notes || []).join(" ")).toLowerCase().includes(want)).slice(0, 30);
+  if (!shown.length) { list.append(el("div", "note", want ? "No event mentions “" + words + "”." : "Nothing has arrived yet.")); return; }
+  for (const e of shown) {
+    const row = el("div", "event");
+    const media = (e.media || [])[0];
+    if (media) row.append(frame(media, e.body)); else row.classList.add("bare");
+    const text = el("div");
+    const when = new Date(e.at * 1000);
+    text.append(el("div", "when", when.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + " · " + e.channel + " · " + fmt.ago(e.at)));
+    text.append(el("div", "what", e.body));
+    if (e.notes && e.notes.length) for (const line of e.notes) text.append(el("div", "seen", line));
+    else text.append(el("div", "seen none", "No note yet."));
+    const ask = el("button", "ask-this", "Ask about this"); ask.type = "button";
+    ask.addEventListener("click", () => { $("question").value = "About event " + e.key + ": "; $("question").focus(); });
+    text.append(ask);
+    row.append(text); list.append(row);
+  }
+  if (events.length > shown.length && !want) list.append(el("div", "note", "The latest " + shown.length + ". Type /events and a word to search further back."));
+  stick();
 }
 
 $("ask").addEventListener("submit", async (event) => {

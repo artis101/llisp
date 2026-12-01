@@ -3,14 +3,21 @@
   "prompt": "prompt.md",
   "engine": { "kind": "mock" },
   "api": { "listen": "127.0.0.1:8080", "token_file": "token" },
-  "plugins": ["notes"],
+  "plugins": ["notes", "events"],
   "ask_policy": "chat",
   "policies": [
     {
       "id": "chat",
       "version": 1,
       "priority": "question",
-      "capabilities": ["camera.list@1", "camera.snapshot@1", "notes.append@1", "notes.read@1"]
+      "capabilities": [
+        "camera.list@1",
+        "camera.snapshot@1",
+        "events.list@1",
+        "events.view@1",
+        "notes.append@1",
+        "notes.read@1"
+      ]
     },
     {
       "id": "protect",

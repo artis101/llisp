@@ -490,3 +490,109 @@ fn clearing_the_conversation_leaves_only_the_prefix() {
         .collect();
     assert_eq!(texts[2], "Hello again.");
 }
+
+#[test]
+fn a_payload_posted_with_its_secret_becomes_an_event_and_is_deleted_once_handled() {
+    const SECRET: &str = "a-test-secret-of-some-length";
+    let mut config = config("webhook");
+    let state = config.state_dir.clone();
+    // A made-up camera system, set up entirely in the channel's settings.
+    config.channels.push(llisp::config::ChannelConfig {
+        name: "alarms".to_string(),
+        kind: "webhook".to_string(),
+        policy: "protect".to_string(),
+        wake: llisp::config::Wake::OncePerBody,
+        settings: Some(json!({
+            "secret": SECRET,
+            "each": "alarm.triggers",
+            "keep": [
+                { "name": "event", "path": "alarm.triggers[*].eventId" },
+                { "name": "camera", "path": "alarm.triggers[*].device", "map": { "AABBCCDDEE01": "front-door" } },
+                { "name": "what", "path": "alarm.triggers[*].key" }
+            ],
+            "key": "event",
+            "body": "{what} on {camera}.",
+            "image": "alarm.thumbnail"
+        })),
+    });
+    let engine = MockEngine::new([call(
+        "notes.append",
+        json!({ "text": "front-door: a courier event=e-1" }),
+    )]);
+    let mut shell = Shell::load(config, Box::new(engine)).unwrap();
+    let ingress = shell.ingress();
+    let alarm = json!({
+        "alarm": {
+            "triggers": [{ "key": "person", "device": "AABBCCDDEE01", "eventId": "e-1" }],
+            "thumbnail": "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ=="
+        }
+    })
+    .to_string();
+    let payloads = || fs::read_dir(state.join("payloads")).unwrap().count();
+
+    // The wrong secret, an unknown channel and a channel without a secret
+    // look the same.
+    assert!(
+        ingress
+            .receive("alarms", "wrong", alarm.as_bytes())
+            .is_none()
+    );
+    assert!(
+        ingress
+            .receive("doorbell", SECRET, alarm.as_bytes())
+            .is_none()
+    );
+    assert!(
+        ingress
+            .receive("cameras", SECRET, alarm.as_bytes())
+            .is_none()
+    );
+
+    let queued = ingress
+        .receive("alarms", SECRET, alarm.as_bytes())
+        .unwrap()
+        .unwrap();
+    let id = queued[0].unwrap();
+    assert_eq!(payloads(), 1);
+
+    // Sent again: recorded, kept from the model, and the payload the first
+    // one still needs stays.
+    let again = ingress
+        .receive("alarms", SECRET, alarm.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, [None]);
+    assert_eq!(payloads(), 1);
+
+    let events = ingress.event_log(Some("alarms"), 10).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["key"], "e-1");
+    assert_eq!(events[0]["body"], "person on front-door.");
+    assert_eq!(events[0]["media"].as_array().unwrap().len(), 1);
+
+    // Handled: the payload goes.
+    assert_eq!(shell.step().unwrap(), Some(id));
+    assert_eq!(payloads(), 0);
+
+    // An update to the same event that says something new wakes the model
+    // again, under the same key.
+    let update = alarm.replace(r#""key":"person""#, r#""key":"animal""#);
+    assert_ne!(update, alarm);
+    let woken = ingress
+        .receive("alarms", SECRET, update.as_bytes())
+        .unwrap()
+        .unwrap();
+    assert!(woken[0].is_some());
+    assert_eq!(
+        ingress.event_log(Some("alarms"), 1).unwrap()[0]["key"],
+        "e-1"
+    );
+
+    // One that does not decode is kept, for a look at what came.
+    assert!(matches!(
+        ingress.receive("alarms", SECRET, b"not json"),
+        Some(Err(Error::Channel(_)))
+    ));
+    // The update's, still waiting, and this one.
+    assert_eq!(payloads(), 2);
+}

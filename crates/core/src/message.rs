@@ -56,6 +56,10 @@ pub struct Draft {
     /// such as a channel's name plus an event id.
     #[serde(default)]
     pub coalesce_key: Option<String>,
+    /// The posted payload this message was decoded from, kept in the
+    /// shell's state until the message is handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
 }
 
 /// One input to the model. A run is the handling of one message.

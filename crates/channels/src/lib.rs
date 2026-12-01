@@ -14,6 +14,7 @@
 //! None of this is the core.
 
 pub mod camera;
+pub mod webhook;
 
 use std::fmt;
 
@@ -31,6 +32,9 @@ pub struct Signal {
     pub body: String,
     /// Media that arrives with it, such as an event's thumbnail.
     pub attachments: Vec<MediaHandle>,
+    /// What the channel wants on the record about it, such as why an image
+    /// it expected is missing. Written to the event log, not to the model.
+    pub remarks: Vec<String>,
 }
 
 impl Signal {
@@ -39,6 +43,7 @@ impl Signal {
             key: key.into(),
             body: body.into(),
             attachments: Vec::new(),
+            remarks: Vec::new(),
         }
     }
 }
@@ -84,6 +89,26 @@ pub trait Channel {
     fn poll(&mut self, _now: u64) -> Result<Vec<Signal>, ChannelError> {
         Ok(Vec::new())
     }
+
+    /// What turns a payload posted from outside into signals, for a channel
+    /// that is posted to in its own format. Asked for once, at load; the
+    /// shell hands it to the API server.
+    fn receiver(&mut self) -> Option<Box<dyn Receive>> {
+        None
+    }
+}
+
+/// Decodes what something outside posts to a channel, in that sender's own
+/// format. It runs on the API server's thread, before the model hears of
+/// anything, so it holds only what decoding needs.
+pub trait Receive: Send + Sync {
+    /// Whether the secret in the URL opens this channel. A channel without
+    /// a secret cannot be posted to this way.
+    fn opens(&self, _secret: &str) -> bool {
+        false
+    }
+
+    fn receive(&self, payload: &[u8]) -> Result<Vec<Signal>, ChannelError>;
 }
 
 /// Every kind of channel that can be named in the shell's config.
@@ -93,7 +118,10 @@ pub const KINDS: [&str; 3] = ["webhook", "timer", "camera"];
 /// A channel takes from `state` only the areas its capabilities declare.
 pub fn load(kind: &str, settings: Value, state: &State) -> Result<Box<dyn Channel>, ChannelError> {
     match kind {
-        "webhook" => Ok(Box::new(Webhook)),
+        "webhook" => Ok(Box::new(webhook::Webhook::load(
+            parse(kind, settings)?,
+            state,
+        )?)),
         "timer" => Ok(Box::new(Timer::new(parse(kind, settings)?))),
         "camera" => {
             let settings: camera::Settings = parse(kind, settings)?;
@@ -121,11 +149,6 @@ fn parse<T: for<'de> Deserialize<'de> + Default>(
         why: error.to_string(),
     })
 }
-
-/// Something outside posts to the shell. Everything arrives by push.
-pub struct Webhook;
-
-impl Channel for Webhook {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

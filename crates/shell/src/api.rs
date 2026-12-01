@@ -11,7 +11,7 @@ pub enum Auth {
     /// The token from the device's own config.
     DeviceToken,
     /// A per-channel secret carried in the URL, so a device that can only
-    /// post to a URL can still push. Not built yet.
+    /// post to a URL can still push.
     ChannelSecret,
 }
 
@@ -23,7 +23,7 @@ pub struct Route {
     pub does: &'static str,
 }
 
-pub const ROUTES: [Route; 11] = [
+pub const ROUTES: [Route; 14] = [
     Route {
         method: "POST",
         path: "/messages",
@@ -53,6 +53,24 @@ pub const ROUTES: [Route; 11] = [
         path: "/channels/<name>",
         auth: Auth::DeviceToken,
         does: "record a signal, then queue it",
+    },
+    Route {
+        method: "POST",
+        path: "/channels/<name>/<secret>",
+        auth: Auth::ChannelSecret,
+        does: "a payload in the sender's own format, decoded by the channel's settings",
+    },
+    Route {
+        method: "POST",
+        path: "/v1/agent/trigger/<name>/<secret>",
+        auth: Auth::ChannelSecret,
+        does: "the same, at the URL the earlier agent server took",
+    },
+    Route {
+        method: "GET",
+        path: "/events",
+        auth: Auth::DeviceToken,
+        does: "read the latest events, newest first, with their notes",
     },
     Route {
         method: "GET",
